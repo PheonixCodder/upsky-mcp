@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "upsky": {
+      "command": "node",
+      "args": ["dist/index.js"]
+    }
+  }
+}

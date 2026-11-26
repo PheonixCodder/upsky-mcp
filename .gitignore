@@ -1,0 +1,22 @@
+# Dependencies & Build Output
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+
+# Reference Clones (kept local like al-ramlah-travels/services/)
+services/
+
+# Secrets, Local Vaults & Scratch Captures (CONST-SEC-02)
+.env
+.env.*
+!.env.example
+.scratch/
+tests/fixtures/upsky/raw/
+upsky-mcp-out/
+*.har
+*.cookies.json
+
+# OS & Editor
+.DS_Store
+Thumbs.db
