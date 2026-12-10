@@ -13,7 +13,12 @@ import { loadAutoLoginCredentials } from "./auth-vault.js";
 import { getUpskyPage } from "./chrome.js";
 import { formatPktTimestamp } from "./platform.js";
 import { SELECTORS } from "./site/selectors.js";
-import { ensureAuthenticated, scrubSensitiveHtml } from "./site/session.js";
+import { assertUpskyCircuitClosed } from "./site/pacing.js";
+import {
+  ensureAuthenticated,
+  gotoAuthenticatedPortalUrl,
+  scrubSensitiveHtml,
+} from "./site/session.js";
 
 const RAW_DIR = resolve(process.cwd(), "tests", "fixtures", "upsky", "raw");
 
@@ -22,7 +27,8 @@ const extraSecrets = creds
   ? [creds.agentCode, creds.email, creds.password]
   : [];
 
-const page = await getUpskyPage(SELECTORS.urls.dashboard);
+assertUpskyCircuitClosed();
+const page = await getUpskyPage();
 const session = await ensureAuthenticated(page);
 
 if (!session.signedIn) {
@@ -35,8 +41,7 @@ if (!session.signedIn) {
 mkdirSync(RAW_DIR, { recursive: true });
 
 // 1. Dashboard (index.php)
-await page
-  .goto(SELECTORS.urls.dashboard, { waitUntil: "domcontentloaded", timeout: 30_000 });
+await gotoAuthenticatedPortalUrl(page, SELECTORS.urls.dashboard, "domcontentloaded");
 await page.waitForTimeout(800);
 writeFileSync(
   resolve(RAW_DIR, "dashboard.html"),
@@ -45,10 +50,11 @@ writeFileSync(
 );
 
 // 2. Full Umrah Packages (package2/index.php — renders both comtype=0 and comtype=1 in DOM)
-await page.goto(SELECTORS.urls.fullUmrahPackages, {
-  waitUntil: "domcontentloaded",
-  timeout: 45_000,
-});
+await gotoAuthenticatedPortalUrl(
+  page,
+  SELECTORS.urls.fullUmrahPackages,
+  "domcontentloaded",
+);
 await page
   .locator(SELECTORS.packagesPage.packageCard)
   .first()
@@ -71,10 +77,11 @@ writeFileSync(
 );
 
 // 3. Group Air Tickets v2 (Umrah category)
-await page.goto(SELECTORS.urls.ticketCategories.umrah, {
-  waitUntil: "domcontentloaded",
-  timeout: 45_000,
-});
+await gotoAuthenticatedPortalUrl(
+  page,
+  SELECTORS.urls.ticketCategories.umrah,
+  "domcontentloaded",
+);
 await page
   .locator(SELECTORS.ticketsPage.singleGroupRow)
   .first()

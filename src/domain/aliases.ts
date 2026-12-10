@@ -4,6 +4,8 @@
  * route tokens, baggage formats, departure/return time windows, weekdays, direct-flight checks, and route patterns.
  */
 
+import { isValidIsoCalendarDate } from "./normalize.js";
+
 export const DAYS_OF_WEEK = [
   "mon",
   "tue",
@@ -141,6 +143,26 @@ const AIRLINE_GROUPS: AirlineAliasGroup[] = [
     iata: "ku",
     aliases: ["kuwait", "kuwait airways", "ku"],
   },
+  {
+    canonical: "flyadeal",
+    iata: "f3",
+    aliases: ["flyadeal", "fly adeal", "adeal", "f3"],
+  },
+  {
+    canonical: "turkish airlines",
+    iata: "tk",
+    aliases: ["turkish", "turkish airlines", "thy", "tk"],
+  },
+  {
+    canonical: "srilankan airlines",
+    iata: "ul",
+    aliases: ["srilankan", "sri lankan", "srilankan airlines", "ul"],
+  },
+  {
+    canonical: "british airways",
+    iata: "ba",
+    aliases: ["british", "british airways", "ba"],
+  },
 ];
 
 interface CityAirportGroup {
@@ -157,20 +179,154 @@ const CITY_AIRPORT_GROUPS: CityAirportGroup[] = [
   { iata: "LYP", names: ["faisalabad", "lyallpur"] },
   { iata: "PEW", names: ["peshawar"] },
   { iata: "UET", names: ["quetta"] },
+  { iata: "DGK", names: ["dera ghazi khan", "d g khan", "dg khan", "dgk"] },
+  { iata: "RYK", names: ["rahim yar khan", "rahimyarkhan", "ryk"] },
+  { iata: "BWP", names: ["bahawalpur", "bwp"] },
   { iata: "JED", names: ["jeddah", "makkah", "mecca"] },
   { iata: "MED", names: ["madinah", "madina", "medina"] },
   { iata: "RUH", names: ["riyadh"] },
   { iata: "DMM", names: ["dammam", "dhahran", "khobar"] },
   { iata: "TIF", names: ["taif"] },
   { iata: "YNB", names: ["yanbu"] },
+  { iata: "GIZ", names: ["jizan", "gizan", "jazan"] },
+  { iata: "AHB", names: ["abha"] },
+  { iata: "ELQ", names: ["qassim", "buraidah", "gassim"] },
   { iata: "DXB", names: ["dubai"] },
   { iata: "SHJ", names: ["sharjah"] },
   { iata: "AUH", names: ["abu dhabi", "abudhabi"] },
+  { iata: "DWC", names: ["al maktoum", "dwc"] },
   { iata: "MCT", names: ["muscat", "oman"] },
   { iata: "LHR", names: ["london", "heathrow"] },
+  { iata: "LGW", names: ["gatwick"] },
   { iata: "MAN", names: ["manchester"] },
   { iata: "BHX", names: ["birmingham"] },
+  { iata: "STN", names: ["stansted"] },
+  { iata: "BAH", names: ["bahrain", "manama"] },
+  { iata: "DOH", names: ["doha", "qatar"] },
+  { iata: "KWI", names: ["kuwait"] },
+  { iata: "IST", names: ["istanbul"] },
+  { iata: "SAW", names: ["sabiha"] },
+  { iata: "CAI", names: ["cairo"] },
+  { iata: "AMM", names: ["amman"] },
 ];
+
+export const KNOWN_AIRPORT_CODES = new Set<string>([
+  ...CITY_AIRPORT_GROUPS.map((g) => g.iata),
+  "SLL",
+  "BKK",
+  "CMB",
+  "KUL",
+  "SIN",
+  "CAN",
+  "YYZ",
+  "JFK",
+  "IAD",
+]);
+
+const AIRLINE_DISPLAY_NAMES: Record<string, string> = {
+  sv: "Saudi Arabian Airlines",
+  pa: "Airblue",
+  xy: "Flynas",
+  pk: "PIA",
+  pf: "AirSial",
+  er: "Serene Air",
+  rx: "Riyadh Air",
+  "9p": "Fly Jinnah",
+  ek: "Emirates",
+  ey: "Etihad Airways",
+  qr: "Qatar Airways",
+  fz: "Flydubai",
+  g9: "Air Arabia",
+  gf: "Gulf Air",
+  wy: "Oman Air",
+  ov: "Salam Air",
+  j9: "Jazeera Airways",
+  ku: "Kuwait Airways",
+  f3: "Flyadeal",
+  tk: "Turkish Airlines",
+  ul: "SriLankan Airlines",
+  ba: "British Airways",
+};
+
+function titleCaseWords(raw: string): string {
+  return raw
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
+    .join(" ");
+}
+
+/**
+ * Resolves a portal airline string + flight numbers into canonical display name and 2-char uppercase IATA code.
+ */
+export function resolveAirlineMetadata(
+  portalAirline: string,
+  flightNumbers: Array<string | null | undefined> = [],
+): { airlineName: string; airlineIataCode: string | null } {
+  const norm = cleanNorm(portalAirline);
+  for (const grp of AIRLINE_GROUPS) {
+    if (
+      grp.canonical === norm ||
+      grp.iata === norm ||
+      grp.aliases.some((a) => cleanNorm(a) === norm)
+    ) {
+      return {
+        airlineName:
+          AIRLINE_DISPLAY_NAMES[grp.iata] ?? titleCaseWords(grp.canonical),
+        airlineIataCode: grp.iata.toUpperCase(),
+      };
+    }
+  }
+
+  const flightPrefix =
+    flightNumbers
+      .map((fn) =>
+        fn?.trim().match(/^([A-Za-z0-9]{2})(?:\s*\d|\b)/)?.[1]?.toUpperCase(),
+      )
+      .find((p): p is string => Boolean(p && /[A-Z]/.test(p))) ?? null;
+
+  if (flightPrefix) {
+    const byFlight = AIRLINE_GROUPS.find(
+      (grp) => grp.iata.toUpperCase() === flightPrefix,
+    );
+    if (byFlight) {
+      return {
+        airlineName:
+          portalAirline.trim().length > 0
+            ? titleCaseWords(portalAirline)
+            : (AIRLINE_DISPLAY_NAMES[byFlight.iata] ??
+                titleCaseWords(byFlight.canonical)),
+        airlineIataCode: flightPrefix,
+      };
+    }
+  }
+
+  return {
+    airlineName:
+      portalAirline.trim().length > 0
+        ? titleCaseWords(portalAirline)
+        : "Unknown Airline",
+    airlineIataCode: flightPrefix,
+  };
+}
+
+/**
+ * Resolves a city name or airport token to a 3-letter uppercase IATA code if recognized.
+ */
+export function resolveAirportIata(
+  rawCityOrCode: string | null | undefined,
+): string | null {
+  if (!rawCityOrCode) return null;
+  const trimmed = rawCityOrCode.trim();
+  if (/^[A-Za-z]{3}$/.test(trimmed)) return trimmed.toUpperCase();
+  const lower = cleanNorm(trimmed);
+  if (!lower) return null;
+  const hit = CITY_AIRPORT_GROUPS.find(
+    (g) => g.iata.toLowerCase() === lower || g.names.includes(lower),
+  );
+  return hit ? hit.iata : null;
+}
 
 function cleanNorm(s: string): string {
   return s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
@@ -225,7 +381,9 @@ export function matchesAirlineQuery(
 
   const normPortal = cleanNorm(portalAirline);
   const flightPrefixes = flightNumbers
-    .map((fn) => fn.trim().match(/^([A-Za-z0-9]{2})\b/)?.[1]?.toLowerCase())
+    .map((fn) =>
+      fn.trim().match(/^([A-Za-z0-9]{2})(?:\s*\d|\b)/)?.[1]?.toLowerCase(),
+    )
     .filter((p): p is string => Boolean(p));
 
   return queries.some((q) => {
@@ -359,7 +517,7 @@ export function classifyTimeWindow(minutes: number | null): TimeWindow | null {
 }
 
 export function getIsoDayOfWeek(isoDate: string): DayOfWeek | null {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) return null;
+  if (!isValidIsoCalendarDate(isoDate)) return null;
   const ms = Date.parse(`${isoDate}T00:00:00Z`);
   if (!Number.isFinite(ms)) return null;
   const utcDay = new Date(ms).getUTCDay(); // 0 = Sun .. 6 = Sat
@@ -369,52 +527,128 @@ export function getIsoDayOfWeek(isoDate: string): DayOfWeek | null {
 
 /**
  * Parses checked baggage allowances across KG and Piece formats:
- * "46 KG" -> 46, "20+7 KG" -> 20, "2x23 KG" / "23x2 KG" -> 46, "2 PC" / "2 Pieces" -> 46, "1 PC" -> 23.
+ * "46 KG" -> 46, "23+23 KG" -> 46, "20+7 KG" -> 20, "2x23 KG" -> 46, "2 PC" -> 46,
+ * "Hand Carry 7 KG" -> 0, "0 Stops" -> null (E-096).
  */
 export function parseFlexibleBaggageKg(
   raw: string | null | undefined,
 ): number | null {
   if (!raw) return null;
   const text = raw.trim();
+  const withoutHandCarry = text
+    .replace(
+      /(?:hand\s*carry|cabin(?:\s*bag(?:gage)?)?)\s*[:=-]?\s*\d+(?:\s*\+\s*\d+)?\s*k?g?/gi,
+      " ",
+    )
+    .replace(/\s+/g, " ")
+    .trim();
+
   const multMatch =
-    text.match(/(\d+)\s*[x*]\s*(\d+)\s*KG/i) ??
-    text.match(/(\d+)\s*KG\s*[x*]\s*(\d+)/i);
+    withoutHandCarry.match(/(\d+)\s*[x*]\s*(\d+)\s*KG/i) ??
+    withoutHandCarry.match(/(\d+)\s*KG\s*[x*]\s*(\d+)/i);
   if (multMatch) {
-    return Number.parseInt(multMatch[1]!, 10) * Number.parseInt(multMatch[2]!, 10);
+    return (
+      Number.parseInt(multMatch[1]!, 10) * Number.parseInt(multMatch[2]!, 10)
+    );
   }
-  const plusKg = text.match(/(\d+)\s*\+\s*\d+\s*KG/i);
+
+  const plusKg = withoutHandCarry.match(/(\d+(?:\s*\+\s*\d+)+)\s*KG/i);
   if (plusKg) {
-    return Number.parseInt(plusKg[1]!, 10);
+    const parts = plusKg[1]!
+      .split("+")
+      .map((p) => Number.parseInt(p.trim(), 10))
+      .filter((n) => Number.isFinite(n) && n >= 0);
+    const checkedParts = parts.filter((n) => n >= 15);
+    if (checkedParts.length > 0) {
+      return checkedParts.reduce((acc, n) => acc + n, 0);
+    }
+    if (parts.length > 0) {
+      return parts[0]!;
+    }
   }
-  const simpleKg = text.match(/(\d+)\s*KG/i);
+
+  const simpleKg = withoutHandCarry.match(/(\d+)\s*KG/i);
   if (simpleKg) {
     return Number.parseInt(simpleKg[1]!, 10);
   }
-  const pieces = text.match(/(\d+)\s*(?:PC|PCS|PIECE|PIECES)\b/i);
+  const pieces = withoutHandCarry.match(
+    /(\d+)\s*(?:PC|PCS|PIECE|PIECES)\b/i,
+  );
   if (pieces) {
     const count = Number.parseInt(pieces[1]!, 10);
     return count > 0 ? count * 23 : 0;
   }
-  if (/\b(?:nil|no\s*bag|hand\s*carry\s*only|0)\b/i.test(text)) {
+  if (
+    /\b(?:nil|no\s*bag(?:gage)?|hand\s*carry(?:\s*only)?)\b/i.test(text) ||
+    /\b0\s*kg\b/i.test(withoutHandCarry)
+  ) {
     return 0;
   }
   return null;
 }
 
-export function isDirectFlightText(flightNumber: string, extraText = ""): boolean {
+const TRANSIT_HUB_CODES = new Set([
+  "DXB",
+  "SHJ",
+  "AUH",
+  "DWC",
+  "DOH",
+  "MCT",
+  "BAH",
+  "KWI",
+  "IST",
+  "SAW",
+  "CAI",
+  "AMM",
+  "CMB",
+  "BKK",
+]);
+
+export function isDirectFlightText(
+  flightNumber: string,
+  extraText = "",
+  sector = "",
+): boolean {
   const combined = `${flightNumber} ${extraText}`;
   if (
-    /\b(?:1\s*stop|2\s*stops|stopover|via\s+[a-z]{3,}|transit|connecting)\b/i.test(
+    /\b(?:[1-9]\d*\s*stops?|stopover|via\s+[a-z]{3,}|transit|connecting|layover)\b/i.test(
       combined,
     )
   ) {
     return false;
   }
   if (
-    /[A-Z0-9]{2}\s*\d{2,4}\s*[/+]\s*[A-Z0-9]{2}\s*\d{2,4}/i.test(flightNumber)
+    /[A-Z0-9]{2}\s*\d{2,4}\s*[-/,+&]\s*[A-Z0-9]{2}\s*\d{2,4}/i.test(
+      flightNumber,
+    )
   ) {
     return false;
   }
+
+  if (sector) {
+    const parts = sector
+      .trim()
+      .toUpperCase()
+      .split(/[-/\s]+/)
+      .map((s) => s.trim())
+      .filter((s) => /^[A-Z0-9]{3}$/.test(s));
+    const isSimpleThreePartRoundTrip =
+      parts.length === 3 && parts[0] === parts[2];
+    if (parts.length >= 3 && !isSimpleThreePartRoundTrip) {
+      const middle = parts.slice(1, -1);
+      const hasKsaHolyAirport =
+        parts.includes("JED") || parts.includes("MED");
+      if (
+        middle.some(
+          (code) =>
+            TRANSIT_HUB_CODES.has(code) || (hasKsaHolyAirport && code === "RUH"),
+        )
+      ) {
+        return false;
+      }
+    }
+  }
+
   return true;
 }
 

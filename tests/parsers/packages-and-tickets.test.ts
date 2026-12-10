@@ -1,8 +1,10 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { parseHotelRatesHtml } from "../../src/site/hotels.js";
 import { parsePackagesHtml } from "../../src/site/packages.js";
 import {
+  parseCompactViewTicketsHtml,
   parseTicketsHtml,
   searchGroupTickets,
 } from "../../src/site/tickets.js";
@@ -78,5 +80,52 @@ describe("Empirical UpSky HTML parsers (Full Umrah Packages & Group Tickets v2)"
     expect(filtered.results[0]?.familyRetailTotalPkr).toBe(
       3 * 185_000 + 35_000,
     );
+  });
+
+  it("parses compact_view.php fallback table rows (including .callnow) and hotel-rates directory pages", () => {
+    const compactHtml = `
+      <table class="table">
+        <tbody>
+          <tr data-depdate="15 Dec 2026">
+            <td data-title="Date">15 - 12 - 2026<br>29 - 12 - 2026</td>
+            <td data-title="Flight No">SV 739<br>SV 734</td>
+            <td data-title="Time">09:00 - 13:00<br>16:00 - 22:30</td>
+            <td data-title="Bag">23 KG<br>46 KG</td>
+            <td data-title="Meal">YES</td>
+            <td data-title="Fare">PKR 179,000</td>
+            <td><button class="callnow" data-tour_id="9912" data-adult_pkr="179000" data-currency="PKR" data-group_name="saudi arabian airlines-LHE-JED-LHE" data-group_cat="UMRAH GROUP" data-airline="saudi arabian airlines">Call Now</button></td>
+          </tr>
+        </tbody>
+      </table>
+    `;
+    const compactRows = parseCompactViewTicketsHtml(compactHtml);
+    expect(compactRows).toHaveLength(1);
+    expect(compactRows[0]).toMatchObject({
+      groupId: "9912",
+      bookingStatus: "call_now",
+      sector: "LHE-JED-LHE",
+      isRoundTrip: true,
+      adultFarePkr: 179_000,
+      seatsAvailable: 0,
+    });
+
+    const hotelRatesHtml = `
+      <table>
+        <tr><th>Hotel Name</th><th>Distance</th><th>Sharing Rate</th></tr>
+        <tr><td>Voco Makkah 5* (Shuttle)</td><td>1500m Ibrahim Al Khalil</td><td>PKR 6,500</td></tr>
+      </table>
+    `;
+    const hotels = parseHotelRatesHtml(hotelRatesHtml, "makkah");
+    expect(hotels).toHaveLength(1);
+    expect(hotels[0]).toMatchObject({
+      vendorHotelRef: "upsky-hotel:makkah:voco-makkah",
+      name: "Voco Makkah",
+      city: "makkah",
+      stars: 5,
+      distanceMeters: 1500,
+      isShuttle: true,
+      road: "Ibrahim Al Khalil Road",
+      sharingNetNightlyPkr: 6_500,
+    });
   });
 });

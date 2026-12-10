@@ -1,13 +1,28 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { join } from "node:path";
 import { z } from "zod";
 import { shapes, type Core } from "./core.js";
-import { HOME_DIR } from "./platform.js";
+import { HOME_DIR, atomicWriteFileSync } from "./platform.js";
+import { RemoteCore } from "./remote.js";
+import { UpskyCooldownError } from "./site/pacing.js";
 
 export const DEFAULT_PORT = Number(process.env.UPSKY_MCP_PORT ?? 8788);
 export const TOKEN_FILE = join(HOME_DIR, "token");
+
+const RPC_METHODS: Readonly<Record<keyof Core, true>> = {
+  status: true,
+  packagesSearch: true,
+  packagesCompare: true,
+  packageDetails: true,
+  packageVsTicket: true,
+  packagePoster: true,
+  ticketsSearch: true,
+  formatQuote: true,
+  exportAlramlah: true,
+  pushAlramlah: true,
+};
 
 export type CoordinatorRole = "owner" | "client" | "none";
 
@@ -60,7 +75,11 @@ export async function startCoordinatorServer(
   const tokenFile = options?.tokenFile ?? TOKEN_FILE;
   const probeRetries = options?.probeRetries ?? 6;
   const token = randomBytes(24).toString("hex");
-  const allowedHosts = new Set([`127.0.0.1:${port}`, `localhost:${port}`]);
+  const allowedHosts = new Set([
+    `127.0.0.1:${port}`,
+    `localhost:${port}`,
+    `[::1]:${port}`,
+  ]);
 
   const server = createServer(async (req, res) => {
     try {
@@ -79,10 +98,17 @@ export async function startCoordinatorServer(
         return sendJson(res, 401, { error: "Missing or invalid x-upsky-token." });
       }
 
-      const method = url.pathname.match(/^\/api\/(\w+)$/)?.[1] as
-        | keyof Core
-        | undefined;
-      if (req.method === "POST" && method && typeof core[method] === "function") {
+      const methodMatch = url.pathname.match(/^\/api\/(\w+)$/);
+      const methodName = methodMatch?.[1];
+      if (
+        req.method === "POST" &&
+        methodName &&
+        Object.hasOwn(RPC_METHODS, methodName)
+      ) {
+        const method = methodName as keyof Core;
+        if (typeof core[method] !== "function") {
+          return sendJson(res, 404, { error: "Endpoint not implemented." });
+        }
         const raw = (await readBody(req, 1024 * 1024)).toString("utf8") || "{}";
         const rawShapes = shapes as Record<string, z.ZodRawShape | undefined>;
         const shape = rawShapes[method];
@@ -95,6 +121,18 @@ export async function startCoordinatorServer(
 
       sendJson(res, 404, { error: "Endpoint not found." });
     } catch (err: unknown) {
+      if (err instanceof UpskyCooldownError) {
+        const errorMsg = err.message.startsWith("HTTP 429:")
+          ? err.message
+          : `HTTP 429: ${err.message}`;
+        return sendJson(res, 429, {
+          error: errorMsg,
+          code: "COOLDOWN_ACTIVE",
+          httpStatus: err.status ?? 429,
+          cooldownUntilIso: err.cooldownUntilIso,
+          reason: err.reason,
+        });
+      }
       const message =
         err instanceof z.ZodError
           ? err.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")
@@ -116,9 +154,9 @@ export async function startCoordinatorServer(
       typeof addr === "object" && addr !== null ? addr.port : port;
     allowedHosts.add(`127.0.0.1:${actualPort}`);
     allowedHosts.add(`localhost:${actualPort}`);
+    allowedHosts.add(`[::1]:${actualPort}`);
 
-    mkdirSync(HOME_DIR, { recursive: true });
-    writeFileSync(tokenFile, token, { mode: 0o600 });
+    atomicWriteFileSync(tokenFile, token, 0o600);
 
     return {
       role: "owner",
@@ -126,7 +164,19 @@ export async function startCoordinatorServer(
       server,
       close: () =>
         new Promise<void>((resolve) => {
-          server.close(() => resolve());
+          server.close(() => {
+            try {
+              if (
+                existsSync(tokenFile) &&
+                readFileSync(tokenFile, "utf8").trim() === token
+              ) {
+                rmSync(tokenFile, { force: true });
+              }
+            } catch {
+              // Best-effort token cleanup
+            }
+            resolve();
+          });
         }),
     };
   }
@@ -148,5 +198,32 @@ export async function startCoordinatorServer(
     await new Promise((r) => setTimeout(r, 800));
   }
 
-  return { role: "client", port, close: async () => undefined };
+  return { role: "none", port, close: async () => undefined };
+}
+
+export async function ensureCoordinator(
+  local: Core,
+  options?: { port?: number; tokenFile?: string; probeRetries?: number },
+): Promise<{
+  role: CoordinatorRole;
+  port: number;
+  core: Core;
+  close: () => Promise<void>;
+}> {
+  const coordinator = await startCoordinatorServer(local, options);
+  if (coordinator.role === "none") {
+    throw new Error(
+      `Port ${coordinator.port} is occupied by a non-responsive or foreign process; refusing to bypass the single-owner UpSky coordinator lock.`,
+    );
+  }
+  const core: Core =
+    coordinator.role === "client"
+      ? new RemoteCore(coordinator.port, options?.tokenFile)
+      : local;
+  return {
+    role: coordinator.role,
+    port: coordinator.port,
+    core,
+    close: coordinator.close,
+  };
 }

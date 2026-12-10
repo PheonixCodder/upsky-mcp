@@ -52,3 +52,37 @@ export function loadAutoLoginCredentials(
 export function hasAutoLoginCredentials(customFile?: string): boolean {
   return loadAutoLoginCredentials(customFile) !== null;
 }
+
+export const DEFAULT_ALRAMLAH_SYNC_URL =
+  "http://localhost:3000/api/admin/vendor-sync";
+
+export interface AlRamlahSyncConfig {
+  syncUrl: string;
+  syncToken: string | null;
+}
+
+/**
+ * Loads Al Ramlah Travels B2B sync configuration (`ALRAMLAH_SYNC_URL`, `ALRAMLAH_SYNC_TOKEN`)
+ * from `process.env` or `~/.upsky-mcp/.env` outside the repository (CONST-SEC-02, OD-07).
+ */
+export function loadAlRamlahSyncConfig(
+  customFile?: string,
+): AlRamlahSyncConfig {
+  const target = customFile ?? credentialsFilePath();
+  const parsed = existsSync(target)
+    ? parseDotEnv(readFileSync(target, "utf8"))
+    : {};
+
+  const envUrl = process.env.ALRAMLAH_SYNC_URL?.trim() ?? "";
+  const fileUrl = parsed.ALRAMLAH_SYNC_URL?.trim() ?? "";
+  const envToken = process.env.ALRAMLAH_SYNC_TOKEN?.trim() ?? "";
+  const fileToken = parsed.ALRAMLAH_SYNC_TOKEN?.trim() ?? "";
+
+  const syncUrl =
+    (customFile ? fileUrl || envUrl : envUrl || fileUrl) ||
+    DEFAULT_ALRAMLAH_SYNC_URL;
+  const syncToken =
+    (customFile ? fileToken || envToken : envToken || fileToken) || null;
+
+  return { syncUrl, syncToken };
+}

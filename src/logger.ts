@@ -6,19 +6,24 @@
 const SECRET_PATTERNS: readonly [RegExp, string][] = [
   [/PHPSESSID\s*=\s*[A-Za-z0-9,-]+/gi, "PHPSESSID=[REDACTED]"],
   [
-    /((?:password|passwd|pwd|secret|token|x-upsky-token|upsky_password|upsky_agent_code)\s*[:=]\s*["']?)([^"'\s,&;}]+)/gi,
+    /((?:password|passwd|pwd|secret|token|x-upsky-token|upsky_password|upsky_agent_code|alramlah_sync_token|sync_token|synctoken)["']?\s*[:=]\s*["']?)([^"'\s,&;}]+)/gi,
     "$1[REDACTED]",
   ],
   [
     /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g,
     "[REDACTED_EMAIL]",
   ],
-  [/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer [REDACTED]"],
+  [/\bBearer\s+[^\s"',;]+/gi, "Bearer [REDACTED]"],
 ];
 
 export function redactSecrets(input: string, extraSecrets: string[] = []): string {
   let out = input;
-  for (const secret of extraSecrets) {
+  const combinedSecrets = [...extraSecrets];
+  const envSyncToken = process.env.ALRAMLAH_SYNC_TOKEN?.trim();
+  if (envSyncToken) {
+    combinedSecrets.push(envSyncToken);
+  }
+  for (const secret of combinedSecrets) {
     const trimmed = secret.trim();
     if (trimmed.length >= 3) {
       out = out.split(trimmed).join("[REDACTED]");

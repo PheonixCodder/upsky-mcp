@@ -8,11 +8,12 @@ export const PLAYBOOK = {
     "4. To evaluate whether UpSky's Full Package or buying UpSky's Group Ticket + DIY Visa/Hotels is cheaper, call upsky_package_vs_ticket with the packageId (and optional diyLandEstimatePerPersonPkr).",
     "5. Protect agency profit with clientBudgetPkr + minMarginPerPersonPkr, and price split-room families with roomAllocations=[{tier:'triple',beds:3},{tier:'double',beds:2}]. Check lowSeatWarning and cacheAgeSeconds before confirming scarce seats.",
     "6. Pass selected items through upsky_format_quote so wholesale trueNetPkr, commissions, AG#/UPV codes, and UpSky branding are 100% stripped (CONST-SEC-03). On upsky_package_poster, pass maxDistanceM, includeRowIndices, or includeRoomColumns=['quad','double'] (Makkah/Madinah hotel columns stay visible automatically).",
-    "7. If any call returns { still_working: true, task_id }, poll upsky_wait with that task_id.",
+    "7. For agency-internal B2B inventory sync into Al Ramlah Travels (OD-07), call upsky_export_alramlah or upsky_push_alramlah (supports limit=0 unlimited packages, groupByFlightMatrix=true, includeCalculatorCatalog=true, includeIncompleteStays=true, includeTickets=true across all tabs, includeCallNow=true, ticketLimit=0 unlimited; never targets upsky.pk).",
+    "8. If any call returns { still_working: true, task_id }, poll upsky_wait with that task_id.",
   ],
   safety_invariants: [
-    "CONST-SEC-01: Strictly read-only + poster export. Never books tickets or mutates balance.",
-    "CONST-SEC-03: Never paste raw trueNetPkr, commissionPkr, or AG#/UPV codes into pilgrim-facing messages.",
-    "CONST-DOM-01: Unpriced (0) room tiers remain 'On Request'—never add markup onto 0.",
+    "CONST-SEC-01: Strictly read-only on upsky.pk + safe poster export. Never books tickets, mutates balance, or pushes sync traffic to upsky.pk.",
+    "CONST-SEC-03 & OD-07: Never paste raw trueNetPkr, commissionPkr, or AG#/UPV codes into pilgrim-facing quotes; trueNetPkr export is strictly gated to agency-internal upsky_export_alramlah / upsky_push_alramlah.",
+    "CONST-DOM-01: Unpriced (0) room tiers remain 'On Request' (null in v2 trueNetPkr)—never add markup onto 0.",
   ],
 } as const;

@@ -1,7 +1,9 @@
+import type { Page } from "playwright-core";
 import { z } from "zod";
 import { getUpskyPage, withBrowserPageLock } from "../chrome.js";
 import {
   DAYS_OF_WEEK,
+  KNOWN_AIRPORT_CODES,
   TIME_WINDOWS,
   classifyTimeWindow,
   getIsoDayOfWeek,
@@ -13,13 +15,24 @@ import {
   type TimeWindow,
 } from "../domain/aliases.js";
 import {
+  decodeHtmlEntities,
+  isValidIsoCalendarDate,
+  parseDmyDashToIso,
+  parseHumanDateToIso,
+  parseIntegerAttr,
+  parseNullablePositiveIntAttr,
+  resolveReturnDateWithRollover,
+} from "../domain/normalize.js";
+import {
   FamilyPaxSchema,
   MarkupSchema,
   applyRetailMarkup,
   type MarkupConfig,
 } from "../domain/pricing.js";
+import { logger } from "../logger.js";
 import { formatPktTimestamp } from "../platform.js";
-import { extractElementsByClass, parseHumanDateToIso } from "./packages.js";
+import { extractElementsByClass } from "./packages.js";
+import { assertUpskyCircuitClosed } from "./pacing.js";
 import {
   SELECTORS,
   TICKET_CATEGORY_URLS,
@@ -210,7 +223,13 @@ export const TicketsSearchFilterSchema = z.object({
   sortBy: z
     .enum(["lowest_fare", "earliest_departure", "most_seats"])
     .default("lowest_fare"),
-  limit: z.number().int().min(1).max(200).default(50),
+  limit: z
+    .number()
+    .int()
+    .min(0)
+    .max(10000)
+    .default(50)
+    .describe("Maximum number of tickets to return (0 returns all matched tickets without slicing)."),
   refresh: z.boolean().default(false),
 });
 
@@ -247,29 +266,145 @@ function getAttr(tag: string, attrName: string): string | null {
     "i",
   );
   const m = tag.match(re);
-  return m ? (m[1] ?? m[2] ?? m[3] ?? "").trim() : null;
+  return m ? decodeHtmlEntities(m[1] ?? m[2] ?? m[3] ?? "").trim() : null;
 }
 
 function splitBrLines(cellHtml: string): string[] {
   return cellHtml
     .split(/<br\s*\/?>/i)
     .map((part) =>
-      part
-        .replace(/<[^>]*>/g, " ")
-        .replace(/&nbsp;/gi, " ")
+      decodeHtmlEntities(part.replace(/<[^>]*>/g, " "))
         .replace(/\s+/g, " ")
         .trim(),
     )
     .filter((line) => line.length > 0);
 }
 
-function parseDmyDashToIso(raw: string): string | null {
-  const m = raw.match(/(\d{1,2})\s*-\s*(\d{1,2})\s*-\s*(\d{4})/);
-  if (!m) return parseHumanDateToIso(raw);
-  const dd = m[1]!.padStart(2, "0");
-  const mm = m[2]!.padStart(2, "0");
-  const yyyy = m[3]!;
-  return `${yyyy}-${mm}-${dd}`;
+const CURRENCY_TOKEN_RE =
+  /\b(PKR|RS\.?|SAR|SR|AED|OMR|BHD|QAR|KWD|GBP|USD|EUR)\b/i;
+
+function normalizeCurrencyCode(raw: string | null | undefined): string {
+  if (!raw) return "PKR";
+  const upper = raw.trim().toUpperCase().replace(/\.$/, "");
+  if (upper === "RS") return "PKR";
+  if (upper === "SR") return "SAR";
+  return upper;
+}
+
+function parseExplicitFareFromText(
+  text: string,
+  requireCurrencyAnchor: boolean,
+): { fare: number; currency: string | null } {
+  const clean = decodeHtmlEntities(text.replace(/<[^>]*>/g, " "))
+    .replace(/\s+/g, " ")
+    .trim();
+  const currencyMatch = clean.match(CURRENCY_TOKEN_RE);
+  const detectedCurrency = currencyMatch
+    ? normalizeCurrencyCode(currencyMatch[1])
+    : null;
+
+  const anchored = clean.match(
+    /(?:PKR|RS\.?|SAR|SR|AED|OMR|BHD|QAR|KWD|GBP|USD|EUR)\s*[:.]?\s*([\d,]{2,})/i,
+  );
+  if (anchored) {
+    const val = Number.parseInt(anchored[1]!.replace(/,/g, ""), 10);
+    if (Number.isFinite(val) && val > 0) {
+      return { fare: val, currency: detectedCurrency };
+    }
+  }
+
+  if (requireCurrencyAnchor) {
+    return { fare: 0, currency: detectedCurrency };
+  }
+
+  // Dedicated fare cell without explicit currency prefix: avoid bare year tokens like 2026
+  const numericMatches = Array.from(clean.matchAll(/\b([\d,]{4,})\b/g)).map(
+    (m) => Number.parseInt(m[1]!.replace(/,/g, ""), 10),
+  );
+  const plausible = numericMatches.find(
+    (n) => Number.isFinite(n) && n >= 10_000,
+  );
+  return { fare: plausible ?? 0, currency: detectedCurrency };
+}
+
+const SECTOR_STOPWORDS = new Set([
+  "ONE",
+  "WAY",
+  "NON",
+  "REF",
+  "TWO",
+  "PRE",
+  "PAY",
+  "TAX",
+  "FEE",
+  "YES",
+  "NOT",
+  "FOR",
+  "AIR",
+  "BAG",
+  "PNR",
+  "TKT",
+  "ALL",
+  "NEW",
+  "OLD",
+  "DAY",
+  "HRS",
+  "MIN",
+  "STD",
+  "VIP",
+  "OFF",
+  "NET",
+  "ADD",
+  "SUB",
+  "PKG",
+]);
+
+function isPlausibleSector(candidate: string): boolean {
+  const parts = candidate
+    .trim()
+    .toUpperCase()
+    .split("-")
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length < 2) return false;
+  if (parts.some((p) => !/^[A-Z]{3}$/.test(p) || SECTOR_STOPWORDS.has(p))) {
+    return false;
+  }
+  return parts.every((p) => KNOWN_AIRPORT_CODES.has(p));
+}
+
+function extractValidSectorFromText(text: string): string {
+  const matches = text.matchAll(/\b([A-Za-z]{3}(?:-[A-Za-z]{3})+)\b/g);
+  for (const m of matches) {
+    const parts = m[1]!.toUpperCase().split("-");
+    for (let len = parts.length; len >= 2; len--) {
+      for (let start = 0; start + len <= parts.length; start++) {
+        const candidate = parts.slice(start, start + len).join("-");
+        if (isPlausibleSector(candidate)) {
+          return candidate;
+        }
+      }
+    }
+  }
+  return "";
+}
+
+function deduplicateTicketRows(rows: GroupTicketRow[]): GroupTicketRow[] {
+  const byGroupId = new Map<string, GroupTicketRow>();
+  for (const row of rows) {
+    const existing = byGroupId.get(row.groupId);
+    if (!existing) {
+      byGroupId.set(row.groupId, row);
+      continue;
+    }
+    if (
+      row.seatsAvailable > existing.seatsAvailable ||
+      (row.bookingStatus === "bookable" && existing.bookingStatus !== "bookable")
+    ) {
+      byGroupId.set(row.groupId, row);
+    }
+  }
+  return Array.from(byGroupId.values());
 }
 
 function computeTripDays(outboundIso: string, returnIso: string | null): number | null {
@@ -308,15 +443,17 @@ export function parseTicketsHtml(
   const rows: GroupTicketRow[] = [];
 
   for (const container of containers) {
-    const containerAirline = (
-      getAttr(container.openTag, "data-airline") ?? ""
+    const containerAirline = decodeHtmlEntities(
+      getAttr(container.openTag, "data-airline") ?? "",
     ).trim();
     const containerSector = (getAttr(container.openTag, "data-sector") ?? "")
       .trim()
       .toUpperCase();
     const h5Match = container.innerHtml.match(/<h5\b[^>]*>([\s\S]*?)<\/h5>/i);
     const routeLabel = h5Match
-      ? h5Match[1]!.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim()
+      ? decodeHtmlEntities(h5Match[1]!.replace(/<[^>]*>/g, " "))
+          .replace(/\s+/g, " ")
+          .trim()
       : containerSector;
 
     const trBlocks = extractElementsByClass(
@@ -345,10 +482,23 @@ export function parseTicketsHtml(
         (dateLines[0] ? parseDmyDashToIso(dateLines[0]) : null) ??
         parseHumanDateToIso(depDateAttr) ??
         "";
-      if (!outboundDate) continue;
+      if (!isValidIsoCalendarDate(outboundDate)) continue;
 
       const departureDayOfWeek = getIsoDayOfWeek(outboundDate);
-      const returnDate = dateLines[1] ? parseDmyDashToIso(dateLines[1]) : null;
+      const rawReturnDate = dateLines[1] ? parseDmyDashToIso(dateLines[1]) : null;
+      const rolloverReturn = resolveReturnDateWithRollover(
+        outboundDate,
+        rawReturnDate,
+      );
+      if (rolloverReturn.invalidBeforeOutbound) {
+        logger.warn("Skipping malformed UpSky group ticket with returnDate < outboundDate", {
+          sector: containerSector,
+          outboundDate,
+          rawReturnDate,
+        });
+        continue;
+      }
+      const returnDate = rolloverReturn.returnDate;
       const isRoundTrip = returnDate !== null;
       const tripDays = computeTripDays(outboundDate, returnDate);
 
@@ -370,19 +520,18 @@ export function parseTicketsHtml(
       const outboundBaggageKg = parseFlexibleBaggageKg(bagLines[0]);
       const returnBaggageKg = parseFlexibleBaggageKg(bagLines[1]);
 
-      const mealText = (cellsByTitle.get("meal") ?? "")
-        .replace(/<[^>]*>/g, " ")
-        .trim();
-      const mealIncluded = /\byes\b/i.test(mealText);
+      const mealText = decodeHtmlEntities(
+        (cellsByTitle.get("meal") ?? "").replace(/<[^>]*>/g, " "),
+      ).trim();
+      const mealIncluded = !/\bno\b/i.test(mealText) && /\byes\b/i.test(mealText);
 
-      const fareCellPlain = (cellsByTitle.get("fare") ?? "")
-        .replace(/<[^>]*>/g, " ")
-        .replace(/,/g, "");
-      const displayFare =
-        Number.parseInt(fareCellPlain.match(/(\d{4,})/)?.[1] ?? "0", 10) || 0;
-      const detectedCurrencyFromCell =
-        fareCellPlain.match(/\b(PKR|SAR|AED|GBP|USD)\b/i)?.[1]?.toUpperCase() ??
-        "PKR";
+      const fareCellRaw = cellsByTitle.get("fare") ?? "";
+      const parsedFareCell = parseExplicitFareFromText(
+        fareCellRaw,
+        fareCellRaw.trim().length === 0,
+      );
+      const displayFare = parsedFareCell.fare;
+      const detectedCurrencyFromCell = parsedFareCell.currency ?? "PKR";
 
       const bookBtnTag =
         actionCellHtml.match(/<button\b[^>]*\bbooknow\b[^>]*>/i)?.[0] ?? null;
@@ -394,44 +543,39 @@ export function parseTicketsHtml(
         ? "bookable"
         : "call_now";
 
+      const fallbackFlightSlug =
+        outboundFlight.replace(/\s+/g, "").toUpperCase() || "TBD";
       const tourId =
         getAttr(btnTag, "data-tour_id") ??
         getAttr(btnTag, "data-fixid") ??
         actionCellHtml.match(/AG#\s*(\d+)/i)?.[1] ??
-        `${containerSector}-${outboundDate}`;
+        `${containerSector}-${outboundDate}-${fallbackFlightSlug}`;
       const agCode = `AG#${tourId}`;
 
-      const currency = (
-        getAttr(btnTag, "data-currency") ?? detectedCurrencyFromCell
-      ).toUpperCase();
+      const currency = normalizeCurrencyCode(
+        getAttr(btnTag, "data-currency") ?? detectedCurrencyFromCell,
+      );
 
-      const adultFarePkr =
-        Number.parseInt(
-          getAttr(btnTag, "data-adult_pkr") ??
-            getAttr(btnTag, "data-price") ??
-            String(displayFare),
-          10,
-        ) || displayFare;
-      const childFarePkr =
-        Number.parseInt(
-          getAttr(btnTag, "data-child_pkr") ??
-            getAttr(btnTag, "data-pchild") ??
-            String(adultFarePkr),
-          10,
-        ) || adultFarePkr;
-      const infantFarePkr =
-        Number.parseInt(
-          getAttr(btnTag, "data-infant_pkr") ??
-            getAttr(btnTag, "data-pinfant") ??
-            "0",
-          10,
-        ) || 0;
+      const rawAdultAttr = parseIntegerAttr(
+        getAttr(btnTag, "data-adult_pkr") ?? getAttr(btnTag, "data-price"),
+        0,
+      );
+      const adultFarePkr = rawAdultAttr > 0 ? rawAdultAttr : displayFare;
+      const rawChildAttr = parseIntegerAttr(
+        getAttr(btnTag, "data-child_pkr") ?? getAttr(btnTag, "data-pchild"),
+        0,
+      );
+      const childFarePkr = rawChildAttr > 0 ? rawChildAttr : adultFarePkr;
+      const infantFarePkr = parseIntegerAttr(
+        getAttr(btnTag, "data-infant_pkr") ?? getAttr(btnTag, "data-pinfant"),
+        0,
+      );
       const seatsAvailable = bookBtnTag
-        ? Number.parseInt(getAttr(btnTag, "data-ava_seats") ?? "0", 10) || 0
+        ? parseIntegerAttr(getAttr(btnTag, "data-ava_seats"), 0)
         : 0;
-      const rawTotSeats = getAttr(btnTag, "data-tot_seats");
-      const totalSeats =
-        rawTotSeats !== null ? Number.parseInt(rawTotSeats, 10) || null : null;
+      const totalSeats = parseNullablePositiveIntAttr(
+        getAttr(btnTag, "data-tot_seats"),
+      );
       const groupCategoryLabel =
         getAttr(btnTag, "data-group_cat") ??
         getAttr(btnTag, "data-goup_type") ??
@@ -441,47 +585,55 @@ export function parseTicketsHtml(
       ).trim();
 
       const isDirect =
-        isDirectFlightText(outboundFlight, outboundTime) &&
+        isDirectFlightText(outboundFlight, outboundTime, containerSector) &&
         (returnFlight === null ||
-          isDirectFlightText(returnFlight, returnTime ?? ""));
+          isDirectFlightText(returnFlight, returnTime ?? "", containerSector));
 
-      rows.push(
-        GroupTicketRowSchema.parse({
+      const parsedRow = GroupTicketRowSchema.safeParse({
+        groupId: tourId,
+        agCode,
+        bookingStatus,
+        currency,
+        category,
+        groupCategoryLabel,
+        airline,
+        sector: containerSector,
+        routeLabel,
+        isRoundTrip,
+        outboundDate,
+        departureDayOfWeek,
+        outboundTimeWindow,
+        returnTimeWindow,
+        returnDate,
+        tripDays,
+        outboundFlight,
+        returnFlight,
+        outboundTime,
+        returnTime,
+        outboundBaggageKg,
+        returnBaggageKg,
+        mealIncluded,
+        isDirect,
+        adultFarePkr,
+        childFarePkr,
+        infantFarePkr,
+        seatsAvailable,
+        totalSeats,
+      });
+
+      if (!parsedRow.success) {
+        logger.warn("Skipping malformed UpSky group ticket row", {
           groupId: tourId,
-          agCode,
-          bookingStatus,
-          currency,
-          category,
-          groupCategoryLabel,
-          airline,
-          sector: containerSector,
-          routeLabel,
-          isRoundTrip,
-          outboundDate,
-          departureDayOfWeek,
-          outboundTimeWindow,
-          returnTimeWindow,
-          returnDate,
-          tripDays,
-          outboundFlight,
-          returnFlight,
-          outboundTime,
-          returnTime,
-          outboundBaggageKg,
-          returnBaggageKg,
-          mealIncluded,
-          isDirect,
-          adultFarePkr,
-          childFarePkr,
-          infantFarePkr,
-          seatsAvailable,
-          totalSeats,
-        }),
-      );
+          issues: parsedRow.error.issues.map((i) => i.message),
+        });
+        continue;
+      }
+
+      rows.push(parsedRow.data);
     }
   }
 
-  return rows;
+  return deduplicateTicketRows(rows);
 }
 
 export function searchGroupTickets(
@@ -701,7 +853,11 @@ export function searchGroupTickets(
       );
       missPenalty += over;
     }
-    if (row.seatsAvailable < seatsRequired) {
+    const skipSeatCheckForCallNow =
+      f.includeCallNow &&
+      row.bookingStatus === "call_now" &&
+      f.minSeats === undefined;
+    if (!skipSeatCheckForCallNow && row.seatsAvailable < seatsRequired) {
       missReasons.push(
         `Only ${row.seatsAvailable} live seat(s) left (${seatsRequired} required)`,
       );
@@ -778,7 +934,7 @@ export function searchGroupTickets(
     matchedCount: matched.length,
     effectiveMarkup,
     nearMisses,
-    results: matched.slice(0, f.limit),
+    results: f.limit === 0 ? matched : matched.slice(0, f.limit),
   };
 }
 
@@ -794,6 +950,343 @@ const ticketsCache = new Map<TicketCategory, TicketsCacheEntry>();
 
 export function clearTicketsCache(): void {
   ticketsCache.clear();
+}
+
+/**
+ * Fallback parser for `https://upsky.pk/compact_view.php` (Spec 0004, 0010+).
+ * Tries standard `.groups-container` parsing first, then falls back to compact table `<tr>` rows with `.booknow`/`.callnow`.
+ */
+export function parseCompactViewTicketsHtml(html: string): GroupTicketRow[] {
+  const standardRows = parseTicketsHtml(html, "all");
+  if (standardRows.length > 0) {
+    return standardRows;
+  }
+
+  const rows: GroupTicketRow[] = [];
+  const trMatches = html.match(/<tr\b[^>]*>[\s\S]*?<\/tr>/gi) ?? [];
+
+  for (const trFull of trMatches) {
+    if (!/\b(?:booknow|callnow|data-tour_id|data-fixid)\b/i.test(trFull)) {
+      continue;
+    }
+    const openTagMatch = trFull.match(/^<tr\b[^>]*>/i);
+    const openTag = openTagMatch?.[0] ?? "<tr>";
+
+    const bookBtnTag =
+      trFull.match(/<button\b[^>]*\bbooknow\b[^>]*>/i)?.[0] ?? null;
+    const callBtnTag =
+      trFull.match(/<(?:button|a)\b[^>]*\bcallnow\b[^>]*>/i)?.[0] ?? null;
+    const btnTag = bookBtnTag ?? callBtnTag ?? "";
+    const bookingStatus: "bookable" | "call_now" = bookBtnTag
+      ? "bookable"
+      : "call_now";
+
+    const tdMatches = Array.from(
+      trFull.matchAll(/<td\b([^>]*)>([\s\S]*?)<\/td>/gi),
+    );
+    const cellsByTitle = new Map<string, string>();
+    const cellLinesList: string[][] = [];
+    for (const td of tdMatches) {
+      const title = (getAttr(`<td ${td[1]}>`, "data-title") ?? "").toLowerCase();
+      const body = td[2]!;
+      if (title) cellsByTitle.set(title, body);
+      cellLinesList.push(splitBrLines(body));
+    }
+    const allLines = cellLinesList.flat();
+
+    const groupName = getAttr(btnTag, "data-group_name") ?? "";
+    const sectorFromGroupName = extractValidSectorFromText(groupName);
+    const rawSectorAttr = (getAttr(openTag, "data-sector") ?? "")
+      .trim()
+      .toUpperCase();
+    const sectorFromAttr = isPlausibleSector(rawSectorAttr)
+      ? rawSectorAttr
+      : "";
+    let sectorFromLines = "";
+    for (const line of allLines) {
+      const candidate = extractValidSectorFromText(line);
+      if (candidate) {
+        sectorFromLines = candidate;
+        break;
+      }
+    }
+    const sector = sectorFromAttr || sectorFromGroupName || sectorFromLines;
+    if (!sector) continue;
+
+    const dateLines = splitBrLines(cellsByTitle.get("date") ?? "");
+    const depAttr =
+      getAttr(btnTag, "data-departure") ??
+      getAttr(openTag, "data-depdate") ??
+      "";
+    const parsedDates = allLines
+      .map((l) => parseDmyDashToIso(l))
+      .filter((d): d is string => Boolean(d));
+    const outboundDate =
+      (dateLines[0] ? parseDmyDashToIso(dateLines[0]) : null) ??
+      parsedDates[0] ??
+      parseHumanDateToIso(depAttr) ??
+      "";
+    if (!isValidIsoCalendarDate(outboundDate)) continue;
+
+    const rawReturnDate =
+      (dateLines[1] ? parseDmyDashToIso(dateLines[1]) : null) ??
+      parsedDates[1] ??
+      null;
+    const rolloverReturn = resolveReturnDateWithRollover(
+      outboundDate,
+      rawReturnDate,
+    );
+    if (rolloverReturn.invalidBeforeOutbound) {
+      logger.warn("Skipping malformed compact_view ticket with returnDate < outboundDate", {
+        sector,
+        outboundDate,
+        rawReturnDate,
+      });
+      continue;
+    }
+    const returnDate = rolloverReturn.returnDate;
+    const isRoundTrip = returnDate !== null;
+    const tripDays = computeTripDays(outboundDate, returnDate);
+
+    const flightLines = splitBrLines(cellsByTitle.get("flight no") ?? "");
+    const detectedFlights = allLines.filter((l) =>
+      /\b[A-Z0-9]{2}\s*\d{2,4}\b/i.test(l) && !/\bAG#\s*\d+/i.test(l),
+    );
+    const outboundFlight = flightLines[0] ?? detectedFlights[0] ?? "";
+    const returnFlight = flightLines[1] ?? detectedFlights[1] ?? null;
+
+    const timeLines = splitBrLines(cellsByTitle.get("time") ?? "");
+    const detectedTimes = allLines.filter((l) =>
+      /\b\d{1,2}:\d{2}\b/.test(l),
+    );
+    const outboundTime = timeLines[0] ?? detectedTimes[0] ?? "";
+    const returnTime = timeLines[1] ?? detectedTimes[1] ?? null;
+
+    const bagLines = splitBrLines(cellsByTitle.get("bag") ?? "");
+    const detectedBags = allLines.filter((l) =>
+      /\b\d+\s*(?:KG|PC|PCS|PIECE|PIECES)\b/i.test(l),
+    );
+    const outboundBaggageKg = parseFlexibleBaggageKg(
+      bagLines[0] ?? detectedBags[0],
+    );
+    const returnBaggageKg = parseFlexibleBaggageKg(
+      bagLines[1] ?? detectedBags[1],
+    );
+
+    const mealText = decodeHtmlEntities(
+      (
+        cellsByTitle.get("meal") ??
+        allLines.find((l) => /^(?:yes|no)$/i.test(l)) ??
+        ""
+      ).replace(/<[^>]*>/g, " "),
+    ).trim();
+    const mealIncluded = !/\bno\b/i.test(mealText) && /\byes\b/i.test(mealText);
+
+    const plainRowText = decodeHtmlEntities(trFull.replace(/<[^>]*>/g, " "));
+    const fareCellRaw = cellsByTitle.get("fare");
+    const parsedFare = fareCellRaw
+      ? parseExplicitFareFromText(fareCellRaw, false)
+      : parseExplicitFareFromText(plainRowText, true);
+    const detectedCurrency = parsedFare.currency ?? "PKR";
+    const currency = normalizeCurrencyCode(
+      getAttr(btnTag, "data-currency") ?? detectedCurrency,
+    );
+    const displayFare =
+      currency === "PKR" && parsedFare.fare > 0 && parsedFare.fare < 10_000
+        ? 0
+        : parsedFare.fare;
+
+    const fallbackFlightSlug =
+      outboundFlight.replace(/\s+/g, "").toUpperCase() || "TBD";
+    const tourId =
+      getAttr(btnTag, "data-tour_id") ??
+      getAttr(btnTag, "data-fixid") ??
+      plainRowText.match(/AG#\s*(\d+)/i)?.[1] ??
+      `${sector}-${outboundDate}-${fallbackFlightSlug}`;
+    const agCode = `AG#${tourId}`;
+
+    const rawAdultAttr = parseIntegerAttr(
+      getAttr(btnTag, "data-adult_pkr") ?? getAttr(btnTag, "data-price"),
+      0,
+    );
+    const adultFarePkr = rawAdultAttr > 0 ? rawAdultAttr : displayFare;
+    const rawChildAttr = parseIntegerAttr(
+      getAttr(btnTag, "data-child_pkr") ?? getAttr(btnTag, "data-pchild"),
+      0,
+    );
+    const childFarePkr = rawChildAttr > 0 ? rawChildAttr : adultFarePkr;
+    const infantFarePkr = parseIntegerAttr(
+      getAttr(btnTag, "data-infant_pkr") ?? getAttr(btnTag, "data-pinfant"),
+      0,
+    );
+    const seatsAvailable = bookBtnTag
+      ? parseIntegerAttr(getAttr(btnTag, "data-ava_seats"), 0)
+      : 0;
+    const totalSeats = parseNullablePositiveIntAttr(
+      getAttr(btnTag, "data-tot_seats"),
+    );
+    const groupCategoryLabel =
+      getAttr(btnTag, "data-group_cat") ??
+      getAttr(btnTag, "data-goup_type") ??
+      "ALL";
+    const airline = (
+      getAttr(btnTag, "data-airline") ??
+      groupName.replace(new RegExp(`[-\\s]*${sector}$`, "i"), "")
+    ).trim();
+
+    const outboundTimeWindow = classifyTimeWindow(
+      parseDepartureClockMinutes(outboundTime),
+    );
+    const returnTimeWindow = returnTime
+      ? classifyTimeWindow(parseDepartureClockMinutes(returnTime))
+      : null;
+    const isDirect =
+      isDirectFlightText(outboundFlight, outboundTime, sector) &&
+      (returnFlight === null ||
+        isDirectFlightText(returnFlight, returnTime ?? "", sector));
+
+    if (
+      adultFarePkr <= 0 ||
+      (currency === "PKR" && adultFarePkr < 10_000)
+    ) {
+      logger.warn("Skipping compact_view ticket row with missing or implausible fare", {
+        groupId: tourId,
+        sector,
+        currency,
+        adultFarePkr,
+      });
+      continue;
+    }
+
+    const parsedRow = GroupTicketRowSchema.safeParse({
+      groupId: tourId,
+      agCode,
+      bookingStatus,
+      currency,
+      category: "all",
+      groupCategoryLabel,
+      airline,
+      sector,
+      routeLabel: sector,
+      isRoundTrip,
+      outboundDate,
+      departureDayOfWeek: getIsoDayOfWeek(outboundDate),
+      outboundTimeWindow,
+      returnTimeWindow,
+      returnDate,
+      tripDays,
+      outboundFlight,
+      returnFlight,
+      outboundTime,
+      returnTime,
+      outboundBaggageKg,
+      returnBaggageKg,
+      mealIncluded,
+      isDirect,
+      adultFarePkr,
+      childFarePkr,
+      infantFarePkr,
+      seatsAvailable,
+      totalSeats,
+    });
+
+    if (!parsedRow.success) {
+      logger.warn("Skipping malformed UpSky compact_view ticket row", {
+        groupId: tourId,
+        issues: parsedRow.error.issues.map((i) => i.message),
+      });
+      continue;
+    }
+
+    rows.push(parsedRow.data);
+  }
+
+  return deduplicateTicketRows(rows);
+}
+
+const TICKETS_AJAX_TIMEOUT_MS = 15_000;
+
+async function waitForTicketsAjaxSettled(
+  page: Page,
+  timeoutMs: number = TICKETS_AJAX_TIMEOUT_MS,
+): Promise<void> {
+  const deadlineMs = Date.now() + timeoutMs;
+  let lastRowCount = -1;
+  let stablePositiveTicks = 0;
+  let settledEmptyTicks = 0;
+
+  while (Date.now() < deadlineMs) {
+    if (page.isClosed()) return;
+
+    const snapshot = await page
+      .evaluate(
+        ({ groupsDataSel, rowSel }) => {
+          const groupsDataEl = document.querySelector(groupsDataSel);
+          const containerText =
+            groupsDataEl instanceof HTMLElement
+              ? groupsDataEl.innerText
+              : (groupsDataEl?.textContent ?? "");
+          const bodyText = document.body?.innerText ?? "";
+          const loadingRe =
+            /loading\s+best\s+group\s+fares|please\s+wait/i;
+          const spinnerVisible = Array.from(
+            document.querySelectorAll(".spinner-border, .loading, #loader"),
+          ).some((el) => (el as HTMLElement).offsetParent !== null);
+          const loadingVisible =
+            spinnerVisible ||
+            loadingRe.test(containerText) ||
+            loadingRe.test(bodyText);
+          const rowCount = document.querySelectorAll(rowSel).length;
+          const rawJq =
+            Reflect.get(window, "jQuery") ?? Reflect.get(window, "$");
+          const rawActive =
+            rawJq && typeof rawJq === "object"
+              ? Reflect.get(rawJq, "active")
+              : undefined;
+          const jqueryActive =
+            typeof rawActive === "number" && Number.isFinite(rawActive)
+              ? rawActive
+              : 0;
+          return { loadingVisible, rowCount, jqueryActive };
+        },
+        {
+          groupsDataSel: SELECTORS.ticketsPage.groupsData,
+          rowSel: SELECTORS.ticketsPage.singleGroupRow,
+        },
+      )
+      .catch(() => ({ loadingVisible: false, rowCount: 0, jqueryActive: 0 }));
+
+    const ajaxBusy = snapshot.loadingVisible || (snapshot.jqueryActive ?? 0) > 0;
+
+    if (ajaxBusy) {
+      stablePositiveTicks = 0;
+      settledEmptyTicks = 0;
+    } else if (snapshot.rowCount > 0) {
+      settledEmptyTicks = 0;
+      if (snapshot.rowCount === lastRowCount) {
+        stablePositiveTicks += 1;
+      } else {
+        lastRowCount = snapshot.rowCount;
+        stablePositiveTicks = 0;
+      }
+
+      if (stablePositiveTicks >= 2) {
+        return;
+      }
+    } else {
+      lastRowCount = 0;
+      stablePositiveTicks = 0;
+      settledEmptyTicks += 1;
+      if (settledEmptyTicks >= 3) {
+        return;
+      }
+    }
+
+    const remaining = deadlineMs - Date.now();
+    if (remaining <= 0) break;
+    const stepMs = snapshot.rowCount > 0 ? 750 : 500;
+    await page.waitForTimeout(Math.min(stepMs, remaining));
+  }
 }
 
 export async function fetchGroupTickets(options?: {
@@ -850,24 +1343,35 @@ export async function fetchGroupTickets(options?: {
       };
     }
 
+    assertUpskyCircuitClosed();
     const page = await getUpskyPage();
     const targetUrl = TICKET_CATEGORY_URLS[category];
-    await gotoAuthenticatedPortalUrl(page, targetUrl, "networkidle");
-    await page
-      .locator(SELECTORS.ticketsPage.singleGroupRow)
-      .first()
-      .waitFor({ state: "attached", timeout: 8_000 })
-      .catch(() => undefined);
+    await gotoAuthenticatedPortalUrl(page, targetUrl, "domcontentloaded");
+    await waitForTicketsAjaxSettled(page);
 
     const html = await page.content();
-    const tickets = parseTicketsHtml(html, category);
+    let tickets = parseTicketsHtml(html, category);
+
+    if (category === "all" && tickets.length === 0) {
+      await gotoAuthenticatedPortalUrl(
+        page,
+        SELECTORS.urls.compactView,
+        "domcontentloaded",
+      );
+      await waitForTicketsAjaxSettled(page, 10_000);
+      const compactHtml = await page.content();
+      tickets = parseCompactViewTicketsHtml(compactHtml);
+    }
+
     const fetchedAtPkt = formatPktTimestamp();
 
-    ticketsCache.set(category, {
-      tickets,
-      fetchedAtMs: Date.now(),
-      fetchedAtPkt,
-    });
+    if (tickets.length > 0 || category !== "all") {
+      ticketsCache.set(category, {
+        tickets,
+        fetchedAtMs: Date.now(),
+        fetchedAtPkt,
+      });
+    }
 
     return {
       category,
@@ -882,4 +1386,37 @@ export async function fetchGroupTickets(options?: {
         : {}),
     };
   });
+}
+
+const ALL_SWEEP_CATEGORIES: readonly TicketCategory[] = [
+  "umrah",
+  "ksa_one_way",
+  "uae_one_way",
+  "oman_one_way",
+  "uk_one_way",
+  "all",
+];
+
+/**
+ * Sweeps all concrete ticket category tabs plus `"all"` (and `compact_view.php` fallback on `"all"`)
+ * and deduplicates rows by `groupId` while preserving concrete category tags.
+ */
+export async function fetchAllCategoriesGroupTickets(options?: {
+  refresh?: boolean;
+}): Promise<GroupTicketRow[]> {
+  const byGroupId = new Map<string, GroupTicketRow>();
+
+  for (const cat of ALL_SWEEP_CATEGORIES) {
+    const snap = await fetchGroupTickets({
+      category: cat,
+      refresh: options?.refresh,
+    });
+    for (const row of snap.tickets) {
+      if (!byGroupId.has(row.groupId)) {
+        byGroupId.set(row.groupId, row);
+      }
+    }
+  }
+
+  return Array.from(byGroupId.values());
 }

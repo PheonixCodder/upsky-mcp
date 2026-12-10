@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import { getUpskyPage, withBrowserPageLock } from "../chrome.js";
 import {
@@ -11,10 +12,24 @@ import {
   parseDepartureClockMinutes,
   parseFlexibleBaggageKg,
 } from "../domain/aliases.js";
+import {
+  cleanCatalogHotelName,
+  decodeHtmlEntities,
+  extractDistanceMetersFromText,
+  isBlankHotelName,
+  isValidIsoCalendarDate,
+  parseHumanDateToIso,
+  parseIntegerAttr,
+  resolveReturnDateWithRollover,
+} from "../domain/normalize.js";
 import type { PackageTab, RoomTier } from "../domain/pricing.js";
+import { logger } from "../logger.js";
 import { formatPktTimestamp } from "../platform.js";
+import { assertUpskyCircuitClosed } from "./pacing.js";
 import { SELECTORS } from "./selectors.js";
 import { gotoAuthenticatedPortalUrl } from "./session.js";
+
+export { parseHumanDateToIso };
 
 export const FlightLegSchema = z.object({
   fromCity: z.string(),
@@ -38,10 +53,14 @@ export const UmrahHotelOptionSchema = z.object({
   entryNo: z.string().nullable(),
   packageCode: z.string(),
   makkahHotel: z.string(),
+  makkahStars: z.number().int().min(1).max(5).nullable().optional(),
+  makkahOrSimilar: z.boolean().optional(),
   makkahDistanceM: z.number().int().nonnegative().nullable(),
   makkahNights: z.number().int().nonnegative().nullable(),
   makkahShuttle: z.boolean(),
   madinahHotel: z.string(),
+  madinahStars: z.number().int().min(1).max(5).nullable().optional(),
+  madinahOrSimilar: z.boolean().optional(),
   madinahDistanceM: z.number().int().nonnegative().nullable(),
   madinahNights: z.number().int().nonnegative().nullable(),
   madinahShuttle: z.boolean(),
@@ -82,39 +101,8 @@ export const UmrahPackageCardSchema = z.object({
 
 export type UmrahPackageCard = z.infer<typeof UmrahPackageCardSchema>;
 
-const MONTHS: Record<string, string> = {
-  jan: "01",
-  feb: "02",
-  mar: "03",
-  apr: "04",
-  may: "05",
-  jun: "06",
-  jul: "07",
-  aug: "08",
-  sep: "09",
-  oct: "10",
-  nov: "11",
-  dec: "12",
-};
-
-export function parseHumanDateToIso(raw: string): string | null {
-  const m = raw.match(/(\d{1,2})\s+([A-Za-z]{3})[a-z]*\s+(\d{4})/);
-  if (!m) return null;
-  const day = m[1]!.padStart(2, "0");
-  const mon = MONTHS[m[2]!.toLowerCase()];
-  const year = m[3]!;
-  return mon ? `${year}-${mon}-${day}` : null;
-}
-
-function decodeHtmlEntities(raw: string): string {
-  return raw
-    .replace(/&amp;/gi, "&")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&apos;/gi, "'")
-    .replace(/&bull;|&#8226;/gi, "•")
-    .replace(/&nbsp;/gi, " ");
+function shortStableHash(seed: string): string {
+  return `h${createHash("sha256").update(seed).digest("hex").slice(0, 10)}`;
 }
 
 function stripTags(html: string): string {
@@ -135,25 +123,36 @@ function getAttr(openTag: string, attrName: string): string | null {
 
 /**
  * Extracts balanced `<tag ... class="...classToken...">...</tag>` blocks safely across nested HTML.
+ * Strips HTML comments, handles quoted `>` in attributes, and bounds class tokens by whitespace (E-090, E-095).
  */
 export function extractElementsByClass(
   html: string,
   tagName: string,
   classToken: string,
 ): Array<{ openTag: string; innerHtml: string; fullHtml: string }> {
+  const cleanHtml = html.replace(/<!--[\s\S]*?-->/g, "");
   const results: Array<{ openTag: string; innerHtml: string; fullHtml: string }> = [];
-  const openTagStarter = new RegExp(`<${tagName}\\b[^>]*>`, "gi");
-  const tagWalker = new RegExp(`<(\\/?)${tagName}\\b[^>]*>`, "gi");
-  const escapedClass = classToken.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const classMatcher = new RegExp(
-    `\\bclass\\s*=\\s*["'][^"']*\\b${escapedClass}\\b[^"']*["']`,
-    "i",
+  const openTagStarter = new RegExp(
+    `<${tagName}\\b(?:[^>"']|"[^"]*"|'[^']*')*>`,
+    "gi",
   );
+  const tagWalker = new RegExp(
+    `<(\\/?)${tagName}\\b(?:[^>"']|"[^"]*"|'[^']*')*>`,
+    "gi",
+  );
+  const targetClassLower = classToken.trim().toLowerCase();
 
   let startMatch: RegExpExecArray | null;
-  while ((startMatch = openTagStarter.exec(html)) !== null) {
+  while ((startMatch = openTagStarter.exec(cleanHtml)) !== null) {
     const openTag = startMatch[0];
-    if (!classMatcher.test(openTag)) continue;
+    const classAttr = getAttr(openTag, "class");
+    if (!classAttr) continue;
+    const tokens = classAttr
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean);
+    if (!tokens.includes(targetClassLower)) continue;
 
     const blockStart = startMatch.index;
     const innerStart = blockStart + openTag.length;
@@ -161,7 +160,7 @@ export function extractElementsByClass(
 
     let depth = 1;
     let walkMatch: RegExpExecArray | null;
-    while (depth > 0 && (walkMatch = tagWalker.exec(html)) !== null) {
+    while (depth > 0 && (walkMatch = tagWalker.exec(cleanHtml)) !== null) {
       const isClosing = walkMatch[1] === "/";
       const isSelfClosing = /\/>\s*$/.test(walkMatch[0]);
       if (isClosing) {
@@ -171,8 +170,8 @@ export function extractElementsByClass(
           const blockEnd = walkMatch.index + walkMatch[0].length;
           results.push({
             openTag,
-            innerHtml: html.slice(innerStart, innerEnd),
-            fullHtml: html.slice(blockStart, blockEnd),
+            innerHtml: cleanHtml.slice(innerStart, innerEnd),
+            fullHtml: cleanHtml.slice(blockStart, blockEnd),
           });
           openTagStarter.lastIndex = blockEnd;
           break;
@@ -195,7 +194,7 @@ function firstInnerTextByClass(
   return found ? stripTags(found.innerHtml) : "";
 }
 
-function parseFlightLeg(rowHtml: string): FlightLeg {
+function parseFlightLeg(rowHtml: string, sector = ""): FlightLeg {
   const ends = extractElementsByClass(rowHtml, "div", "api-route-end");
   const depHtml = ends[0]?.innerHtml ?? "";
   const arrHtml = ends[1]?.innerHtml ?? "";
@@ -223,8 +222,11 @@ function parseFlightLeg(rowHtml: string): FlightLeg {
   const legInfoBlock = extractElementsByClass(rowHtml, "div", "api-leg-info")[0];
   const legInfoText = legInfoBlock ? stripTags(legInfoBlock.innerHtml) : "";
   const baggageKg = parseFlexibleBaggageKg(legInfoText);
-  const mealIncluded = /\bmeal\s+included\b/i.test(legInfoText);
-  const isDirect = isDirectFlightText(flightNumber, legInfoText);
+  const mealIncluded =
+    !/\bno\s+meal\b|\bmeal\s+not\s+included\b|\bwithout\s+meal\b/i.test(
+      legInfoText,
+    ) && /\bmeal\s+included\b/i.test(legInfoText);
+  const isDirect = isDirectFlightText(flightNumber, legInfoText, sector);
 
   return {
     fromCity,
@@ -242,35 +244,38 @@ function parseFlightLeg(rowHtml: string): FlightLeg {
   };
 }
 
-function cleanHotelName(raw: string): string {
-  return raw.replace(/\s+n$/i, "").replace(/\s+/g, " ").trim();
-}
-
-function isMissingHotelText(name: string): boolean {
-  const trimmed = name.trim();
-  return (
-    trimmed.length === 0 ||
-    /^[-—–]+$/.test(trimmed) ||
-    /^(?:n\/?a|none|nil)$/i.test(trimmed)
-  );
+function extractInlineStars(raw: string): number | null {
+  const m = raw.match(/\b([1-5])\s*(?:★|☆|-?\s*stars?\b|\*(?=\s|$|[),.;:]))/i);
+  return m ? Number.parseInt(m[1]!, 10) : null;
 }
 
 function parseHotelCell(cellHtml: string): {
   name: string;
+  stars: number | null;
+  orSimilar: boolean;
   distanceM: number | null;
   nights: number | null;
   shuttle: boolean;
+  isMissing: boolean;
 } {
   const rawName = firstInnerTextByClass(cellHtml, "div", "api-hotel-name");
-  const name = cleanHotelName(rawName);
   const meta = firstInnerTextByClass(cellHtml, "div", "api-hotel-meta");
-  const distMatch =
-    meta.match(/(\d+)\s*m\s*from\s*Haram/i) ?? name.match(/\((\d+)\s*m\)/i);
+  const cleaned = cleanCatalogHotelName(rawName);
+  const stars = extractInlineStars(`${rawName} ${meta}`);
+  const distanceM = extractDistanceMetersFromText(`${meta} ${rawName}`);
   const nightsMatch = meta.match(/(\d+)\s*Nights?/i);
-  const distanceM = distMatch ? Number.parseInt(distMatch[1]!, 10) : null;
   const nights = nightsMatch ? Number.parseInt(nightsMatch[1]!, 10) : null;
-  const shuttle = /\bshuttle\b/i.test(name) || /\bshuttle\b/i.test(meta);
-  return { name, distanceM, nights, shuttle };
+  const shuttle = /\bshuttle\b/i.test(rawName) || /\bshuttle\b/i.test(meta);
+  const isMissing = cleaned.isBlank || isBlankHotelName(cleaned.cleanName);
+  return {
+    name: isMissing ? "" : cleaned.cleanName,
+    stars,
+    orSimilar: cleaned.orSimilar,
+    distanceM,
+    nights,
+    shuttle,
+    isMissing,
+  };
 }
 
 function mapDataLabelToRoomTier(label: string | null): RoomTier | null {
@@ -295,31 +300,66 @@ export function parsePackagesHtml(html: string): UmrahPackageCard[] {
 
   for (let idx = 0; idx < cardBlocks.length; idx++) {
     const card = cardBlocks[idx]!;
-    const comTypeRaw = getAttr(card.openTag, "data-comtype") ?? "0";
+    const comTypeRaw = (getAttr(card.openTag, "data-comtype") ?? "0").trim();
     const tab: PackageTab = comTypeRaw === "1" ? "commission" : "non_commission";
-    const durationDays = Math.max(
-      1,
-      Number.parseInt(getAttr(card.openTag, "data-duration") ?? "1", 10) || 1,
-    );
     const airline = (getAttr(card.openTag, "data-airline") ?? "")
       .replace(/\s+/g, " ")
       .trim();
     const sector = (getAttr(card.openTag, "data-sector") ?? "")
       .trim()
       .toUpperCase();
-    const departureDate = (getAttr(card.openTag, "data-date") ?? "").trim();
+
+    const routeRows = extractElementsByClass(card.innerHtml, "div", "api-route-row");
+    const outboundLeg = routeRows[0]
+      ? parseFlightLeg(routeRows[0].innerHtml, sector)
+      : null;
+    const rawReturnLeg = routeRows[1]
+      ? parseFlightLeg(routeRows[1].innerHtml, sector)
+      : null;
+
+    const attrDepDate = (getAttr(card.openTag, "data-date") ?? "").trim();
+    const departureDate = isValidIsoCalendarDate(attrDepDate)
+      ? attrDepDate
+      : (outboundLeg?.departureDateIso ?? "");
+    if (!isValidIsoCalendarDate(departureDate)) {
+      logger.warn("Skipping malformed UpSky package card without valid departureDate", {
+        cardIndex: idx,
+        airline,
+        sector,
+        rawDate: attrDepDate,
+      });
+      continue;
+    }
+
     const departureDayOfWeek = getIsoDayOfWeek(departureDate);
-    const startingPricePkr =
-      Number.parseInt(getAttr(card.openTag, "data-minprice") ?? "0", 10) || 0;
-    const seatsAvailable =
-      Number.parseInt(getAttr(card.openTag, "data-seats") ?? "0", 10) || 0;
-    const rawDist = Number.parseInt(
-      getAttr(card.openTag, "data-distance") ?? "",
-      10,
+    const rolloverReturn = resolveReturnDateWithRollover(
+      departureDate,
+      rawReturnLeg?.departureDateIso ?? null,
     );
-    const cardMinDistanceM = Number.isFinite(rawDist) && rawDist > 0 ? rawDist : null;
+    const returnLeg =
+      rawReturnLeg && !rolloverReturn.invalidBeforeOutbound
+        ? {
+            ...rawReturnLeg,
+            ...(rolloverReturn.returnDate
+              ? { departureDateIso: rolloverReturn.returnDate }
+              : {}),
+          }
+        : null;
+    const returnDate = rolloverReturn.returnDate;
+
+    const startingPricePkr = parseIntegerAttr(
+      getAttr(card.openTag, "data-minprice"),
+      0,
+    );
+    const seatsAvailable = parseIntegerAttr(
+      getAttr(card.openTag, "data-seats"),
+      0,
+    );
+    const rawDist = parseIntegerAttr(getAttr(card.openTag, "data-distance"), 0);
+    const cardMinDistanceM = rawDist > 0 ? rawDist : null;
     const rawTransport = (getAttr(card.openTag, "data-transport") ?? "").trim();
-    const transportRoute = rawTransport.length > 0 ? rawTransport.toUpperCase() : null;
+    const transportRoute =
+      rawTransport.length > 0 ? rawTransport.toUpperCase() : null;
 
     const posterMatch = card.innerHtml.match(/openPoster\(\s*['"]?(\d+)['"]?\s*\)/i);
     const selectMatch = card.innerHtml.match(
@@ -327,19 +367,31 @@ export function parsePackagesHtml(html: string): UmrahPackageCard[] {
     );
     const firstBadge = firstInnerTextByClass(card.innerHtml, "span", "api-pkg-badge");
     const badgeDigits = firstBadge.match(/(\d+)/)?.[1];
+    const fallbackPkgId = shortStableHash(
+      `${tab}|${airline}|${sector}|${departureDate}|${outboundLeg?.flightNumber ?? ""}|${returnLeg?.flightNumber ?? ""}|${startingPricePkr}`,
+    );
     const packageId =
-      posterMatch?.[1] ?? selectMatch?.[1] ?? badgeDigits ?? String(idx + 1);
+      posterMatch?.[1] ?? selectMatch?.[1] ?? badgeDigits ?? fallbackPkgId;
     const packageCode = firstBadge || `UPV${packageId}`;
 
-    const routeRows = extractElementsByClass(card.innerHtml, "div", "api-route-row");
-    const outboundLeg = routeRows[0] ? parseFlightLeg(routeRows[0].innerHtml) : null;
-    const returnLeg = routeRows[1] ? parseFlightLeg(routeRows[1].innerHtml) : null;
-    const returnDate = returnLeg?.departureDateIso ?? null;
     const routePattern = detectRoutePattern(
       sector,
       outboundLeg?.toCity,
       returnLeg?.fromCity,
     );
+
+    const parsedAttrDuration = parseIntegerAttr(
+      getAttr(card.openTag, "data-duration"),
+      0,
+    );
+    const dateDerivedDuration =
+      returnDate && returnDate >= departureDate
+        ? Math.round(
+            (Date.parse(`${returnDate}T00:00:00Z`) -
+              Date.parse(`${departureDate}T00:00:00Z`)) /
+              86_400_000,
+          ) + 1
+        : 0;
 
     const tbodyBlock = extractElementsByClass(
       card.innerHtml,
@@ -350,7 +402,16 @@ export function parsePackagesHtml(html: string): UmrahPackageCard[] {
       ? extractElementsByClass(tbodyBlock.innerHtml, "div", "api-detail-tr")
       : [];
 
-    const hotelOptions: UmrahHotelOption[] = detailRows.map((row, rowIdx) => {
+    const provisionalDurationDays =
+      parsedAttrDuration > 0
+        ? parsedAttrDuration
+        : dateDerivedDuration > 0
+          ? dateDerivedDuration
+          : 1;
+
+    const rawOptions: UmrahHotelOption[] = [];
+    for (let rowIdx = 0; rowIdx < detailRows.length; rowIdx++) {
+      const row = detailRows[rowIdx]!;
       const rowBadge =
         firstInnerTextByClass(row.innerHtml, "span", "api-pkg-badge") ||
         packageCode;
@@ -365,7 +426,7 @@ export function parsePackagesHtml(html: string): UmrahPackageCard[] {
         triple: null,
         double: null,
       };
-      let hotelOptionId = `${packageId}-${rowIdx + 1}`;
+      let extractedHotelOptionId: string | null = null;
       let entryNo: string | null = null;
 
       for (const cell of cells) {
@@ -382,19 +443,17 @@ export function parsePackagesHtml(html: string): UmrahPackageCard[] {
         if (tier) {
           const isEmptyTier = /\bapi-room-empty\b/i.test(cell.openTag);
           const rawPriceStr = getAttr(cell.openTag, "data-base-price");
-          const parsedPrice =
-            !isEmptyTier && rawPriceStr !== null
-              ? Number.parseInt(rawPriceStr, 10)
-              : Number.NaN;
           basePricesPkr[tier] =
-            Number.isFinite(parsedPrice) && parsedPrice >= 0 ? parsedPrice : null;
+            !isEmptyTier && rawPriceStr !== null && /\d/.test(rawPriceStr)
+              ? parseIntegerAttr(rawPriceStr, 0)
+              : null;
 
           const onclick = getAttr(cell.openTag, "onclick") ?? "";
           const callArgs = onclick.match(
             /selectPackageWithMarkup\(\s*['"]([^'"]+)['"]\s*,\s*['"]([^'"]+)['"]\s*,\s*['"]([^'"]+)['"]\s*,\s*this\s*(?:,\s*['"]([^'"]*)['"])?\s*\)/i,
           );
           if (callArgs) {
-            hotelOptionId = callArgs[2]!;
+            extractedHotelOptionId = callArgs[2]!;
             if (callArgs[4]) entryNo = callArgs[4];
           }
         }
@@ -403,13 +462,26 @@ export function parsePackagesHtml(html: string): UmrahPackageCard[] {
       const makkah = parseHotelCell(makkahCellHtml);
       const madinah = parseHotelCell(madinahCellHtml);
 
-      const makkahMissing = isMissingHotelText(makkah.name);
-      const madinahMissing = isMissingHotelText(madinah.name);
+      const makkahMissing = makkah.isMissing;
+      const madinahMissing = madinah.isMissing;
       const isMakkahOnly = !makkahMissing && madinahMissing;
       const totalHotelNights =
         makkah.nights !== null || madinah.nights !== null
           ? (makkah.nights ?? 0) + (madinah.nights ?? 0)
           : null;
+
+      const hotelOptionId =
+        extractedHotelOptionId ??
+        shortStableHash(
+          `${packageId}|${makkah.name}|${makkah.nights ?? ""}|${madinah.name}|${madinah.nights ?? ""}|${basePricesPkr.sharing ?? ""}|${basePricesPkr.quad ?? ""}|${basePricesPkr.triple ?? ""}|${basePricesPkr.double ?? ""}`,
+        );
+
+      const effectiveDuration =
+        provisionalDurationDays > 1
+          ? provisionalDurationDays
+          : totalHotelNights !== null && totalHotelNights > 0
+            ? totalHotelNights + 1
+            : 1;
 
       const dataWarnings: string[] = [];
       if (makkahMissing) {
@@ -418,13 +490,18 @@ export function parsePackagesHtml(html: string): UmrahPackageCard[] {
       if (madinahMissing) {
         dataWarnings.push("Madinah hotel is missing ('—') on supplier row.");
       }
+      if (rolloverReturn.invalidBeforeOutbound) {
+        dataWarnings.push(
+          "Return leg date preceded outbound date and was cleared.",
+        );
+      }
       if (
         totalHotelNights !== null &&
-        durationDays >= 7 &&
-        totalHotelNights < durationDays - 2
+        effectiveDuration >= 7 &&
+        totalHotelNights < effectiveDuration - 2
       ) {
         dataWarnings.push(
-          `Total hotel nights (${totalHotelNights}) are fewer than expected for a ${durationDays}-day package.`,
+          `Total hotel nights (${totalHotelNights}) are fewer than expected for a ${effectiveDuration}-day package.`,
         );
       }
 
@@ -432,18 +509,22 @@ export function parsePackagesHtml(html: string): UmrahPackageCard[] {
         !makkahMissing &&
         !madinahMissing &&
         (totalHotelNights === null ||
-          durationDays < 7 ||
-          totalHotelNights >= durationDays - 2);
+          effectiveDuration < 7 ||
+          totalHotelNights >= effectiveDuration - 2);
 
-      return UmrahHotelOptionSchema.parse({
+      const parsedOption = UmrahHotelOptionSchema.safeParse({
         hotelOptionId,
         entryNo,
         packageCode: rowBadge,
         makkahHotel: makkah.name,
+        makkahStars: makkah.stars,
+        makkahOrSimilar: makkah.orSimilar,
         makkahDistanceM: makkah.distanceM,
         makkahNights: makkah.nights,
         makkahShuttle: makkah.shuttle,
         madinahHotel: madinah.name,
+        madinahStars: madinah.stars,
+        madinahOrSimilar: madinah.orSimilar,
         madinahDistanceM: madinah.distanceM,
         madinahNights: madinah.nights,
         madinahShuttle: madinah.shuttle,
@@ -453,29 +534,89 @@ export function parsePackagesHtml(html: string): UmrahPackageCard[] {
         dataWarnings,
         basePricesPkr,
       });
+
+      if (!parsedOption.success) {
+        logger.warn("Skipping malformed UpSky package hotel option row", {
+          packageId,
+          rowIndex: rowIdx,
+          issues: parsedOption.error.issues.map((i) => i.message),
+        });
+        continue;
+      }
+      rawOptions.push(parsedOption.data);
+    }
+
+    // Disambiguate duplicate hotelOptionIds using entryNo or content hash (E-092)
+    const optionIdCounts = new Map<string, number>();
+    for (const opt of rawOptions) {
+      optionIdCounts.set(
+        opt.hotelOptionId,
+        (optionIdCounts.get(opt.hotelOptionId) ?? 0) + 1,
+      );
+    }
+    const seenFinalOptionIds = new Set<string>();
+    const hotelOptions: UmrahHotelOption[] = rawOptions.map((opt) => {
+      let finalId = opt.hotelOptionId;
+      if ((optionIdCounts.get(opt.hotelOptionId) ?? 0) > 1) {
+        const entrySuffix = opt.entryNo?.trim();
+        finalId = entrySuffix
+          ? `${opt.hotelOptionId}~${entrySuffix}`
+          : `${opt.hotelOptionId}~${shortStableHash(`${opt.makkahHotel}|${opt.madinahHotel}|${opt.basePricesPkr.quad ?? ""}`).slice(1, 7)}`;
+      }
+      if (seenFinalOptionIds.has(finalId)) {
+        finalId = `${finalId}~${shortStableHash(`${finalId}|${seenFinalOptionIds.size}|${opt.makkahHotel}|${opt.madinahHotel}`).slice(1, 7)}`;
+      }
+      seenFinalOptionIds.add(finalId);
+      return finalId === opt.hotelOptionId
+        ? opt
+        : { ...opt, hotelOptionId: finalId };
     });
 
-    cards.push(
-      UmrahPackageCardSchema.parse({
-        packageId,
-        packageCode,
-        tab,
-        durationDays,
-        airline,
-        sector,
-        routePattern,
-        departureDate,
-        departureDayOfWeek,
-        returnDate,
-        startingPricePkr,
-        seatsAvailable,
-        cardMinDistanceM,
-        transportRoute,
-        outboundLeg,
-        returnLeg,
-        hotelOptions,
-      }),
+    const maxHotelNights = hotelOptions.reduce(
+      (maxN, o) =>
+        o.totalHotelNights !== null && o.totalHotelNights > maxN
+          ? o.totalHotelNights
+          : maxN,
+      0,
     );
+    const durationDays =
+      parsedAttrDuration > 0
+        ? parsedAttrDuration
+        : dateDerivedDuration > 0
+          ? dateDerivedDuration
+          : maxHotelNights > 0
+            ? maxHotelNights + 1
+            : 1;
+
+    const parsedCard = UmrahPackageCardSchema.safeParse({
+      packageId,
+      packageCode,
+      tab,
+      durationDays,
+      airline,
+      sector,
+      routePattern,
+      departureDate,
+      departureDayOfWeek,
+      returnDate,
+      startingPricePkr,
+      seatsAvailable,
+      cardMinDistanceM,
+      transportRoute,
+      outboundLeg,
+      returnLeg,
+      hotelOptions,
+    });
+
+    if (!parsedCard.success) {
+      logger.warn("Skipping malformed UpSky package card", {
+        packageId,
+        issues: parsedCard.error.issues.map((i) => i.message),
+      });
+      continue;
+    }
+
+    cards.push(parsedCard.data);
   }
 
   return cards;
@@ -543,6 +684,7 @@ export async function fetchFullUmrahPackages(options?: {
       };
     }
 
+    assertUpskyCircuitClosed();
     const page = await getUpskyPage();
     await gotoAuthenticatedPortalUrl(
       page,

@@ -5,18 +5,14 @@ import { LocalCore, shapes, type Core } from "./core.js";
 import { logger } from "./logger.js";
 import { TaskTracker } from "./patience.js";
 import { PLAYBOOK } from "./playbook.js";
-import { RemoteCore } from "./remote.js";
-import { startCoordinatorServer } from "./server.js";
+import { ensureCoordinator } from "./server.js";
 
 const PATIENCE_MS = Number(process.env.UPSKY_MCP_PATIENCE_MS ?? 45_000);
 const tracker = new TaskTracker(PATIENCE_MS);
 
 const local = new LocalCore();
-const coordinator = await startCoordinatorServer(local);
-const core: Core =
-  coordinator.role === "client"
-    ? new RemoteCore(coordinator.port)
-    : local;
+const coordinator = await ensureCoordinator(local);
+const core: Core = coordinator.core;
 
 logger.info("upsky-mcp initialized", {
   role: coordinator.role,
@@ -207,9 +203,9 @@ server.registerTool(
 server.registerTool(
   "upsky_export_alramlah",
   {
-    title: "Export selected Umrah packages as Al Ramlah Studio JSON",
+    title: "Export UpSky packages & tickets as Al Ramlah Vendor Sync v2 JSON",
     description:
-      "Export selected or top-ranked UpSky package options into al-ramlah-travels Studio v1 JSON schema (retail rates only, On Request preserved).",
+      "Export all or filtered UpSky Full Umrah Packages (optional groupByFlightMatrix, includeIncompleteStays, includeCalculatorCatalog, limit=0 unlimited) and optional Group Air Tickets across all tabs (includeCallNow, ticketLimit=0 unlimited) into al-ramlah-vendor-sync/v2 JSON (OD-07 agency-internal use only).",
     inputSchema: shapes.exportAlramlah,
     annotations: { readOnlyHint: true, openWorldHint: false },
   },
@@ -217,6 +213,24 @@ server.registerTool(
     reply(
       tracker.runPatient("upsky_export_alramlah", core.exportAlramlah(args)),
     ),
+);
+
+server.registerTool(
+  "upsky_push_alramlah",
+  {
+    title: "Push UpSky packages & tickets (v2) to Al Ramlah Travels",
+    description:
+      "Build an al-ramlah-vendor-sync/v2 payload (packages[] + tickets[] + optional hotelOptions/calculatorCatalog with trueNetPkr) and POST it with Bearer auth to Al Ramlah Travels (/api/admin/vendor-sync). Enforces URL allowlist (never upsky.pk per CONST-SEC-01) and agency-internal OD-07 contract.",
+    inputSchema: shapes.pushAlramlah,
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
+  },
+  (args) =>
+    reply(tracker.runPatient("upsky_push_alramlah", core.pushAlramlah(args))),
 );
 
 await server.connect(new StdioServerTransport());

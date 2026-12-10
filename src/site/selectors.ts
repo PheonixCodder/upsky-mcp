@@ -27,6 +27,9 @@ export const SELECTORS = {
     fullUmrahPackages: "https://upsky.pk/package2/index.php",
     packagePosterBase: "https://upsky.pk/package2/poster.php",
     groupTicketsV2: "https://upsky.pk/groups-by-filter-new.php",
+    compactView: "https://upsky.pk/compact_view.php",
+    makkahHotelsRates: "https://upsky.pk/makkah-hotels-rates.php",
+    madinaHotelsRates: "https://upsky.pk/madina-hotels-rates.php",
     ticketCategories: TICKET_CATEGORY_URLS,
   },
   login: {

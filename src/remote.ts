@@ -7,10 +7,12 @@ import type {
   PackageVsTicketResult,
   PackagesCompareResult,
   PackagesSearchResult,
+  PushAlRamlahResult,
   StatusResult,
   TicketsSearchResult,
 } from "./core.js";
 import { DEFAULT_PORT, TOKEN_FILE } from "./server.js";
+import { UpskyCooldownError } from "./site/pacing.js";
 import type { PosterExportResult } from "./site/poster.js";
 
 export class RemoteCore implements Core {
@@ -28,9 +30,35 @@ export class RemoteCore implements Core {
         "x-upsky-token": token,
       },
       body: JSON.stringify(args ?? {}),
+      signal: AbortSignal.timeout(180_000),
     });
-    const data = (await res.json()) as { error?: string };
+    const data = (await res.json()) as {
+      error?: string;
+      code?: string;
+      httpStatus?: number | "challenge";
+      cooldownUntilIso?: string;
+      reason?: string;
+    };
     if (!res.ok) {
+      if (
+        res.status === 429 &&
+        data.code === "COOLDOWN_ACTIVE" &&
+        typeof data.cooldownUntilIso === "string"
+      ) {
+        const parsedStatus =
+          data.httpStatus === "challenge" || typeof data.httpStatus === "number"
+            ? data.httpStatus
+            : 429;
+        throw new UpskyCooldownError({
+          status: parsedStatus,
+          reason:
+            typeof data.reason === "string"
+              ? data.reason
+              : (data.error ?? "UpSky cooldown active"),
+          cooldownUntilIso: data.cooldownUntilIso,
+          message: data.error,
+        });
+      }
       throw new Error(
         data.error ?? `upsky-mcp owner process answered HTTP ${res.status}`,
       );
@@ -55,4 +83,6 @@ export class RemoteCore implements Core {
     this.call<FormatQuoteResult>("formatQuote", args);
   exportAlramlah: Core["exportAlramlah"] = (args) =>
     this.call<ExportAlramlahResult>("exportAlramlah", args);
+  pushAlramlah: Core["pushAlramlah"] = (args) =>
+    this.call<PushAlRamlahResult>("pushAlramlah", args);
 }

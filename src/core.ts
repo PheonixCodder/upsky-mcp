@@ -34,11 +34,18 @@ import {
   type RankedPackageOption,
 } from "./domain/ranking.js";
 import {
-  exportForAlRamlahStudio,
-  type AlRamlahStudioExport,
+  buildAlRamlahVendorSyncV2,
+  pushAlRamlahVendorSync,
+  type AlRamlahCalculatorCatalogHotelV2,
+  type AlRamlahVendorSyncPayloadV2,
+  type PushAlRamlahVendorSyncResult,
+  type TicketSyncInput,
 } from "./formatters/alramlah-studio.js";
+import { matchesSectorQuery } from "./domain/aliases.js";
+import { type TicketCategory } from "./site/selectors.js";
 import { formatAlRamlahWhatsappQuote } from "./formatters/whatsapp-quote.js";
 import { OUTPUT_ROOT, formatPktTimestamp } from "./platform.js";
+import { fetchHaramainHotelRatesCatalog } from "./site/hotels.js";
 import {
   fetchFullUmrahPackages,
   type UmrahPackageCard,
@@ -55,10 +62,16 @@ import {
   type PortalSessionState,
 } from "./site/session.js";
 import {
+  UpskyCooldownError,
+  readUpskyCooldownState,
+} from "./site/pacing.js";
+import {
   TICKET_CATEGORIES,
   TicketsSearchFilterSchema,
+  fetchAllCategoriesGroupTickets,
   fetchGroupTickets,
   searchGroupTickets,
+  type GroupTicketRow,
   type PricedGroupTicket,
   type TicketNearMiss,
 } from "./site/tickets.js";
@@ -116,23 +129,161 @@ const formatQuoteObject = z.object({
   customNote: z.string().optional(),
 });
 
+const TICKET_SYNC_TABS = [
+  ...TICKET_CATEGORIES,
+  "ksa",
+  "uae",
+  "oman",
+  "bahrain",
+  "bahrain_one_way",
+  "uk",
+] as const;
+
+type TicketSyncTab = (typeof TICKET_SYNC_TABS)[number];
+
+const ALL_SYNC_TABS = [
+  "both",
+  "non_commission",
+  "commission",
+  ...TICKET_SYNC_TABS,
+] as const;
+
+function isTicketSyncTab(value: string | undefined): value is TicketSyncTab {
+  return (
+    value !== undefined &&
+    (TICKET_SYNC_TABS as readonly string[]).includes(value)
+  );
+}
+
+function mapSyncTabToTicketCategory(tab: TicketSyncTab): TicketCategory {
+  if (tab === "ksa") return "ksa_one_way";
+  if (tab === "uae") return "uae_one_way";
+  if (tab === "oman") return "oman_one_way";
+  if (tab === "bahrain" || tab === "bahrain_one_way") return "all";
+  if (tab === "uk") return "uk_one_way";
+  return tab;
+}
+
 const exportAlramlahObject = z.object({
+  includePackages: z
+    .boolean()
+    .default(true)
+    .describe("Include Full Umrah Packages in packages[] (default true)."),
   optionKeys: z
     .array(z.string())
     .default([])
     .describe(
-      "Specific optionKeys ('<packageId>:<hotelOptionId>') to export. Leave empty to export top matching options from filters.",
+      "Specific package optionKeys ('<packageId>:<hotelOptionId>') to export. Leave empty to export top matching options from filters.",
     ),
+  includeTickets: z
+    .boolean()
+    .default(false)
+    .describe(
+      "When true, fetches and exports Group Air Tickets into tickets[] (automatically true when ticketGroupIds, ticketCategory, or ticketTab is provided).",
+    ),
+  ticketGroupIds: z
+    .array(z.string())
+    .default([])
+    .describe(
+      "Specific ticket groupIds (e.g. '3641' or 'AG#3641') to include in tickets[].",
+    ),
+  tab: z
+    .enum(ALL_SYNC_TABS)
+    .optional()
+    .describe(
+      "Package tab ('both' | 'non_commission' | 'commission') or ticket tab ('umrah' | 'ksa' | 'uae' | 'oman' | 'bahrain' | 'uk' | 'all').",
+    ),
+  packageTab: z
+    .enum(["both", "non_commission", "commission"])
+    .optional()
+    .describe("Explicit Full Umrah Packages tab filter."),
+  ticketCategory: z
+    .enum(TICKET_SYNC_TABS)
+    .optional()
+    .describe("Explicit Group Tickets tab filter."),
+  ticketTab: z
+    .enum(TICKET_SYNC_TABS)
+    .optional()
+    .describe("Alias for ticketCategory ('umrah' | 'ksa' | 'uae' | 'oman' | 'bahrain' | 'uk' | 'all')."),
+  sweepAllTicketCategories: z
+    .boolean()
+    .default(false)
+    .describe(
+      "When false (default), exporting 'all' or omitted ticketCategory makes a single paced page load to groups-by-filter-new.php?groups=all (with compact_view.php fallback only if empty). Set true only when explicitly sweeping all 6 regional ticket tabs.",
+    ),
+  origin: z
+    .string()
+    .optional()
+    .describe("Origin airport/city filter across packages and tickets (e.g. 'LHE', 'Lahore', 'Pindi')."),
   sector: z.string().optional(),
+  sectors: z.array(z.string()).optional(),
   airline: z.string().optional(),
-  durationDays: z.number().int().positive().optional(),
+  airlines: z.array(z.string()).optional(),
+  durationDays: z
+    .union([z.number().int().positive(), z.array(z.number().int().positive())])
+    .optional(),
+  departureDateFrom: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/)
+    .optional(),
+  departureDateTo: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/)
+    .optional(),
+  includeIncompleteStays: z.boolean().default(false),
+  includeCallNow: z
+    .boolean()
+    .default(false)
+    .describe("When true, includes '.callnow' ticket rows alongside instant '.booknow' rows."),
+  groupByFlightMatrix: z
+    .boolean()
+    .default(true)
+    .describe(
+      "When true (default), groups package options by flightGroupKey with lead option at top-level and all hotel variants inside hotelOptions[].",
+    ),
+  includeCalculatorCatalog: z
+    .boolean()
+    .default(false)
+    .describe(
+      "When true, exports deduplicated Makkah & Madinah hotels into calculatorCatalog.hotels.",
+    ),
+  includeHotelRates: z
+    .boolean()
+    .default(false)
+    .describe(
+      "When true (with includeCalculatorCatalog), also scrapes makkah-hotels-rates.php and madina-hotels-rates.php.",
+    ),
   commissionPerPersonPkr: z.number().min(0).default(0),
   markup: MarkupSchema.default({ type: "none", value: 0 }),
-  limit: z.number().int().min(1).max(50).default(10),
+  limit: z
+    .number()
+    .int()
+    .min(0)
+    .max(50000)
+    .default(0)
+    .describe("Maximum number of package options to export (0 returns all matching packages)."),
+  ticketLimit: z
+    .number()
+    .int()
+    .min(0)
+    .max(10000)
+    .default(100)
+    .describe("Maximum number of tickets to export (0 returns all matching tickets)."),
+  refresh: z.boolean().default(false),
   saveToFile: z
     .boolean()
     .default(false)
     .describe("When true, also writes JSON to ~/upsky-mcp-out/exports/."),
+});
+
+const pushAlramlahObject = exportAlramlahObject.extend({
+  syncUrl: z
+    .string()
+    .url()
+    .optional()
+    .describe(
+      "Optional override for ALRAMLAH_SYNC_URL (only http://localhost:..., http://127.0.0.1:..., or https://alramlahtravels.com/... allowed; upsky.pk is strictly forbidden).",
+    ),
 });
 
 export const shapes = {
@@ -167,6 +318,7 @@ export const shapes = {
   ticketsSearch: TicketsSearchFilterSchema.shape,
   formatQuote: formatQuoteObject.shape,
   exportAlramlah: exportAlramlahObject.shape,
+  pushAlramlah: pushAlramlahObject.shape,
 };
 
 export interface StatusResult {
@@ -180,6 +332,7 @@ export interface StatusResult {
   autoLoginConfigured: boolean;
   reauthenticated: boolean;
   checkedAtPkt: string;
+  cooldown?: ReturnType<typeof readUpskyCooldownState>;
   hint?: string;
 }
 
@@ -255,7 +408,11 @@ export interface FormatQuoteResult {
   redactionVerified: true;
 }
 
-export interface ExportAlramlahResult extends AlRamlahStudioExport {
+export interface ExportAlramlahResult extends AlRamlahVendorSyncPayloadV2 {
+  savedFilePath?: string;
+}
+
+export interface PushAlRamlahResult extends PushAlRamlahVendorSyncResult {
   savedFilePath?: string;
 }
 
@@ -285,6 +442,9 @@ export interface Core {
   exportAlramlah(
     args: z.input<typeof exportAlramlahObject>,
   ): Promise<ExportAlramlahResult>;
+  pushAlramlah(
+    args: z.input<typeof pushAlramlahObject>,
+  ): Promise<PushAlRamlahResult>;
 }
 
 export class LocalCore implements Core {
@@ -292,6 +452,24 @@ export class LocalCore implements Core {
     const detailed = args.detailed ?? true;
     const cdpUp = await isCdpUp();
     const autoLoginConfigured = hasAutoLoginCredentials();
+    const existingCooldown = readUpskyCooldownState();
+
+    if (existingCooldown?.active) {
+      return {
+        signedIn: false,
+        inPortal: false,
+        agencyName: null,
+        currentUrl: null,
+        cdpUp,
+        cdpPort: CDP_PORT,
+        profileDir: PROFILE_DIR,
+        autoLoginConfigured,
+        reauthenticated: false,
+        checkedAtPkt: formatPktTimestamp(),
+        cooldown: existingCooldown,
+        hint: `UpSky portal circuit breaker is open until ${existingCooldown.cooldownUntilIso} (${String(existingCooldown.status)}: ${existingCooldown.reason}).`,
+      };
+    }
 
     if (!detailed && !cdpUp) {
       return {
@@ -305,29 +483,55 @@ export class LocalCore implements Core {
         autoLoginConfigured,
         reauthenticated: false,
         checkedAtPkt: formatPktTimestamp(),
+        cooldown: null,
         hint: "Dedicated Chrome is not open yet. Call upsky_status with detailed=true or run `npm run login`.",
       };
     }
 
     return withBrowserPageLock(async () => {
       const page = await getUpskyPage();
-      const session: PortalSessionState = autoLoginConfigured
-        ? await ensureAuthenticated(page)
-        : await inspectPortalSession(page);
+      try {
+        const onUpskyOrigin = /^https?:\/\/(www\.)?upsky\.pk(\/|$)/i.test(
+          page.url(),
+        );
+        const session: PortalSessionState =
+          autoLoginConfigured || !onUpskyOrigin
+            ? await ensureAuthenticated(page)
+            : await inspectPortalSession(page);
 
-      return {
-        signedIn: session.signedIn,
-        inPortal: session.inPortal,
-        agencyName: session.agencyName,
-        currentUrl: session.currentUrl,
-        cdpUp: true,
-        cdpPort: CDP_PORT,
-        profileDir: PROFILE_DIR,
-        autoLoginConfigured: session.autoLoginConfigured,
-        reauthenticated: session.reauthenticated,
-        checkedAtPkt: session.checkedAtPkt,
-        ...(session.hint ? { hint: session.hint } : {}),
-      };
+        return {
+          signedIn: session.signedIn,
+          inPortal: session.inPortal,
+          agencyName: session.agencyName,
+          currentUrl: session.currentUrl,
+          cdpUp: true,
+          cdpPort: CDP_PORT,
+          profileDir: PROFILE_DIR,
+          autoLoginConfigured: session.autoLoginConfigured,
+          reauthenticated: session.reauthenticated,
+          checkedAtPkt: session.checkedAtPkt,
+          cooldown: readUpskyCooldownState(),
+          ...(session.hint ? { hint: session.hint } : {}),
+        };
+      } catch (err: unknown) {
+        if (err instanceof UpskyCooldownError) {
+          return {
+            signedIn: false,
+            inPortal: false,
+            agencyName: null,
+            currentUrl: page.url(),
+            cdpUp: true,
+            cdpPort: CDP_PORT,
+            profileDir: PROFILE_DIR,
+            autoLoginConfigured,
+            reauthenticated: false,
+            checkedAtPkt: formatPktTimestamp(),
+            cooldown: readUpskyCooldownState(),
+            hint: err.message,
+          };
+        }
+        throw err;
+      }
     });
   }
 
@@ -514,7 +718,7 @@ export class LocalCore implements Core {
           markup: parsed.markup,
           pax: parsed.pax,
           minSeats: 0,
-          limit: 300,
+          limit: 0,
         });
         for (const r of cardRanked.results) byKey.set(r.optionKey, r);
       }
@@ -544,7 +748,7 @@ export class LocalCore implements Core {
           infants: parsed.pax.infants,
         },
         minSeats: 0,
-        limit: 200,
+        limit: 0,
       }).results;
       const byId = new Map(priced.map((t) => [t.groupId, t]));
       for (const rawId of parsed.ticketGroupIds) {
@@ -575,53 +779,244 @@ export class LocalCore implements Core {
     };
   }
 
+  private async buildVendorSyncPayload(
+    parsed: z.output<typeof exportAlramlahObject>,
+  ): Promise<AlRamlahVendorSyncPayloadV2> {
+    const resolvedPackageTab: "both" | "non_commission" | "commission" =
+      parsed.packageTab ??
+      (parsed.tab === "non_commission" ||
+      parsed.tab === "commission" ||
+      parsed.tab === "both"
+        ? parsed.tab
+        : "both");
+
+    const rawTicketTab: TicketSyncTab | undefined =
+      parsed.ticketCategory ??
+      parsed.ticketTab ??
+      (isTicketSyncTab(parsed.tab) ? parsed.tab : undefined);
+
+    const shouldIncludeTickets =
+      parsed.includeTickets ||
+      parsed.ticketGroupIds.length > 0 ||
+      rawTicketTab !== undefined;
+
+    const shouldIncludeCalculatorCatalog =
+      parsed.includeCalculatorCatalog || parsed.includeHotelRates;
+
+    let sourcePackageCards: UmrahPackageCard[] | undefined;
+    let selectedPackages: RankedPackageOption[] = [];
+    if (parsed.includePackages || shouldIncludeCalculatorCatalog) {
+      const packageRefresh = parsed.includePackages ? parsed.refresh : false;
+      const snap = await fetchFullUmrahPackages({ refresh: packageRefresh });
+      sourcePackageCards = snap.packages;
+      if (parsed.includePackages) {
+        if (parsed.optionKeys.length > 0) {
+          const keySet = new Set(parsed.optionKeys.map((k) => k.trim()));
+          const byKey = new Map<string, RankedPackageOption>();
+          for (const card of snap.packages) {
+            const cardRanked = searchAndRankPackageOptions([card], {
+              tab: "both",
+              includeOnRequest: true,
+              includeIncompleteStays: true,
+              commissionPerPersonPkr: parsed.commissionPerPersonPkr,
+              markup: parsed.markup,
+              minSeats: 0,
+              limit: 0,
+            }).results;
+            for (const r of cardRanked) {
+              if (keySet.has(r.optionKey)) byKey.set(r.optionKey, r);
+            }
+          }
+          selectedPackages = parsed.optionKeys
+            .map((k) => byKey.get(k.trim()))
+            .filter((item): item is RankedPackageOption => Boolean(item));
+          if (selectedPackages.length === 0) {
+            throw new Error(
+              `None of the requested package optionKeys (${parsed.optionKeys.join(", ")}) matched live UpSky inventory.`,
+            );
+          }
+        } else {
+          selectedPackages = searchAndRankPackageOptions(snap.packages, {
+            tab: resolvedPackageTab,
+            originCity: parsed.origin,
+            sector: parsed.sector,
+            sectors: parsed.sectors,
+            airline: parsed.airline,
+            airlines: parsed.airlines,
+            durationDays: parsed.durationDays,
+            departureDateFrom: parsed.departureDateFrom,
+            departureDateTo: parsed.departureDateTo,
+            includeIncompleteStays: parsed.includeIncompleteStays,
+            roomTypes: ["sharing", "quint", "quad", "triple", "double"],
+            commissionPerPersonPkr: parsed.commissionPerPersonPkr,
+            markup: parsed.markup,
+            minSeats: 0,
+            limit: parsed.limit,
+          }).results;
+        }
+      }
+    }
+
+    let selectedTickets: TicketSyncInput[] = [];
+    if (shouldIncludeTickets) {
+      const effectiveTab: TicketSyncTab = rawTicketTab ?? "all";
+      const fetchCategory = mapSyncTabToTicketCategory(effectiveTab);
+      const shouldSweepAllTabs =
+        parsed.sweepAllTicketCategories === true &&
+        (rawTicketTab === undefined ||
+          effectiveTab === "all" ||
+          fetchCategory === "all");
+      const rawFetchedTickets: GroupTicketRow[] = shouldSweepAllTabs
+        ? await fetchAllCategoriesGroupTickets({ refresh: parsed.refresh })
+        : (
+            await fetchGroupTickets({
+              category: fetchCategory,
+              refresh: parsed.refresh,
+            })
+          ).tickets;
+
+      const baseRows: TicketSyncInput[] = rawFetchedTickets
+        .filter((row) => row.currency === "PKR" && row.adultFarePkr > 0)
+        .filter((row) =>
+          effectiveTab === "bahrain" || effectiveTab === "bahrain_one_way"
+            ? /\bbahrain\b|\bbah\b/i.test(
+                `${row.groupCategoryLabel} ${row.sector} ${row.routeLabel}`,
+              )
+            : true,
+        )
+        .map((row) => ({
+          ...row,
+          tabCategory:
+            rawTicketTab && rawTicketTab !== "all" ? rawTicketTab : row.category,
+        }));
+
+      if (parsed.ticketGroupIds.length > 0) {
+        const cleanIds = parsed.ticketGroupIds.map((id) =>
+          id.trim().replace(/^AG#\s*/i, ""),
+        );
+        const byId = new Map(baseRows.map((row) => [row.groupId, row]));
+        selectedTickets = cleanIds
+          .map((id) => byId.get(id))
+          .filter((item): item is TicketSyncInput => Boolean(item));
+        if (selectedTickets.length === 0) {
+          throw new Error(
+            `None of the requested ticketGroupIds (${parsed.ticketGroupIds.join(", ")}) matched category "${fetchCategory}".`,
+          );
+        }
+      } else {
+        const originFiltered = parsed.origin
+          ? baseRows.filter((row) => {
+              const originSeg = row.sector.split(/[-/\s]+/)[0] ?? "";
+              return matchesSectorQuery(
+                originSeg,
+                [row.routeLabel],
+                parsed.origin,
+              );
+            })
+          : baseRows;
+
+        const availabilityFiltered = originFiltered.filter(
+          (row) =>
+            (row.bookingStatus === "bookable" && row.seatsAvailable >= 0) ||
+            (parsed.includeCallNow && row.bookingStatus === "call_now"),
+        );
+
+        const searched = searchGroupTickets(availabilityFiltered, {
+          category: fetchCategory,
+          sector: parsed.sector,
+          sectors: parsed.sectors,
+          airline: parsed.airline,
+          airlines: parsed.airlines,
+          departureDateFrom: parsed.departureDateFrom,
+          departureDateTo: parsed.departureDateTo,
+          includeCallNow: parsed.includeCallNow,
+          minSeats: 0,
+          limit: parsed.ticketLimit,
+        }).results;
+
+        const byId = new Map<string, TicketSyncInput>();
+        for (const row of availabilityFiltered) {
+          const prev = byId.get(row.groupId);
+          if (!prev || row.seatsAvailable > prev.seatsAvailable) {
+            byId.set(row.groupId, row);
+          }
+        }
+        const seenTicketIds = new Set<string>();
+        selectedTickets = [];
+        for (const row of searched) {
+          if (seenTicketIds.has(row.groupId)) continue;
+          seenTicketIds.add(row.groupId);
+          selectedTickets.push(
+            byId.get(row.groupId) ?? {
+              ...row,
+              tabCategory:
+                rawTicketTab && rawTicketTab !== "all"
+                  ? rawTicketTab
+                  : row.category,
+            },
+          );
+        }
+      }
+    }
+
+    let extraCatalogHotels: AlRamlahCalculatorCatalogHotelV2[] | undefined;
+    if (shouldIncludeCalculatorCatalog && parsed.includeHotelRates) {
+      extraCatalogHotels = await fetchHaramainHotelRatesCatalog({
+        refresh: parsed.refresh,
+      });
+    }
+
+    return buildAlRamlahVendorSyncV2({
+      packages: selectedPackages,
+      sourcePackages: sourcePackageCards,
+      tickets: selectedTickets,
+      upskyCommissionAppliedPkr: parsed.commissionPerPersonPkr,
+      groupByFlightMatrix: parsed.groupByFlightMatrix,
+      includeCalculatorCatalog: shouldIncludeCalculatorCatalog,
+      extraCatalogHotels,
+    });
+  }
+
+  private maybeSaveVendorSyncFile(
+    payload: AlRamlahVendorSyncPayloadV2,
+    saveToFile: boolean,
+  ): string | undefined {
+    if (!saveToFile) return undefined;
+    const outDir = join(OUTPUT_ROOT, "exports");
+    mkdirSync(outDir, { recursive: true });
+    const savedFilePath = join(
+      outDir,
+      `alramlah-sync-v2-${Date.now()}.json`,
+    );
+    writeFileSync(savedFilePath, JSON.stringify(payload, null, 2), "utf8");
+    return savedFilePath;
+  }
+
   async exportAlramlah(
     rawArgs: z.input<typeof exportAlramlahObject>,
   ): Promise<ExportAlramlahResult> {
     const parsed = exportAlramlahObject.parse(rawArgs);
-    const snap = await fetchFullUmrahPackages();
+    const payload = await this.buildVendorSyncPayload(parsed);
+    const savedFilePath = this.maybeSaveVendorSyncFile(
+      payload,
+      parsed.saveToFile,
+    );
+    return savedFilePath ? { ...payload, savedFilePath } : payload;
+  }
 
-    let selected: RankedPackageOption[];
-    if (parsed.optionKeys.length > 0) {
-      const keySet = new Set(parsed.optionKeys.map((k) => k.trim()));
-      selected = [];
-      for (const card of snap.packages) {
-        const cardRanked = searchAndRankPackageOptions([card], {
-          tab: "both",
-          includeOnRequest: true,
-          includeIncompleteStays: true,
-          commissionPerPersonPkr: parsed.commissionPerPersonPkr,
-          markup: parsed.markup,
-          minSeats: 0,
-          limit: 300,
-        }).results;
-        for (const r of cardRanked) {
-          if (keySet.has(r.optionKey)) selected.push(r);
-        }
-      }
-    } else {
-      selected = searchAndRankPackageOptions(snap.packages, {
-        tab: "both",
-        sector: parsed.sector,
-        airline: parsed.airline,
-        durationDays: parsed.durationDays,
-        commissionPerPersonPkr: parsed.commissionPerPersonPkr,
-        markup: parsed.markup,
-        limit: parsed.limit,
-      }).results;
-    }
-
-    const exported = exportForAlRamlahStudio(selected);
-    if (parsed.saveToFile) {
-      const outDir = join(OUTPUT_ROOT, "exports");
-      mkdirSync(outDir, { recursive: true });
-      const savedFilePath = join(
-        outDir,
-        `alramlah-packages-${Date.now()}.json`,
-      );
-      writeFileSync(savedFilePath, JSON.stringify(exported, null, 2), "utf8");
-      return { ...exported, savedFilePath };
-    }
-    return exported;
+  async pushAlramlah(
+    rawArgs: z.input<typeof pushAlramlahObject>,
+  ): Promise<PushAlRamlahResult> {
+    const parsed = pushAlramlahObject.parse(rawArgs);
+    const payload = await this.buildVendorSyncPayload(parsed);
+    const savedFilePath = this.maybeSaveVendorSyncFile(
+      payload,
+      parsed.saveToFile,
+    );
+    const pushRes = await pushAlRamlahVendorSync(
+      payload,
+      parsed.syncUrl ? { syncUrl: parsed.syncUrl } : undefined,
+    );
+    return savedFilePath ? { ...pushRes, savedFilePath } : pushRes;
   }
 }

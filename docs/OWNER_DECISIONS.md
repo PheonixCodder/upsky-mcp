@@ -1,6 +1,6 @@
-# `upsky-mcp` — Ratified Owner Decisions (`OD-01`–`OD-06`)
+# `upsky-mcp` — Ratified Owner Decisions (`OD-01`–`OD-07`)
 
-**Ratified Date**: `2026-11-25` (Session 01 `/grill-me` Design Walkthrough + Approved Implementation Plan)
+**Ratified Date**: `2026-11-25` (Session 01 `/grill-me` Design Walkthrough + Session 02 `OD-07` B2B Vendor Sync v2 Addendum)
 
 | ID | Decision Area | Ratified Choice | Governing Invariants & Specs |
 | :--- | :--- | :--- | :--- |
@@ -10,3 +10,4 @@
 | **`OD-04`** | **Package Comparison & Ticket Scope** | **Unified Cross-Tab True-Net + Family Ranking & All 4 Ticket Tabs**: Scan `Non-Commission` and `Commission` packages together normalized by `trueNetPkr` + family total (`Sharing`/`Quad`/`Triple`/`Double` + `0`-tier `"On Request"`), and cover all 4 Group Ticket tabs (`Umrah` default, `UAE One Way`, `KSA One Way`, `All Types`). | `CONST-DOM-01`, `CONST-DOM-02`, `Spec 0003`, `Spec 0004` |
 | **`OD-05`** | **Surfaces & Output Formatters** | **MCP Server + CLI + Al Ramlah Formatters (No Custom Web UI in v1)**: Ship MCP server (with single-owner lock on `127.0.0.1:8788`), CLI commands, client-safe WhatsApp quote formatter (`CONST-SEC-03` wholesale stripped), and `al-ramlah-travels` Studio JSON export; defer optional local Web Studio UI. | `CONST-SEC-03`, `CONST-SEC-05`, `Spec 0001`, `Spec 0005` |
 | **`OD-06`** | **Repository Layout, Skills & Ledger** | **Root-Level `Beta` CDD/SDD + Verbatim Prompt Ledger + 11 Skills**: Root package layout (`services/` gitignored), 9 ported `jsmastery-pro/skills` + 2 domain skills (`upsky-portal-dom`, `prompt-ledger`), and deterministic 8-gate `scripts/verify-cdd.mjs` enforcing `docs/journal/PROMPT_LEDGER.md`. | `CONST-SEC-04`, `CONST-CDD-01`, `Spec 0001` |
+| **`OD-07`** | **Agency-Internal B2B Sync v2 (`al-ramlah-vendor-sync/v2`)** | **Authenticated Agency-Internal `trueNetPkr` Push**: While client-facing `upsky_format_quote` strips `100%` of wholesale net/commission (`CONST-SEC-03`), authenticated agency-internal B2B sync tools (`upsky_export_alramlah` v2 & `upsky_push_alramlah`) emit `al-ramlah-vendor-sync/v2` `trueNetPkr` (`packages[]` + `tickets[]`) exclusively to Al Ramlah Travels' admin-gated `POST /api/admin/vendor-sync` inbox (`http://localhost:...`, `http://127.0.0.1:...`, or `https://alramlahtravels.com/...`, authenticated via `ALRAMLAH_SYNC_TOKEN`; never `upsky.pk`). | `CONST-SEC-01`, `CONST-SEC-02`, `CONST-SEC-03`, `CONST-DOM-01`, `Spec 0010` |

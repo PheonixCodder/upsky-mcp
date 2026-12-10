@@ -5,10 +5,19 @@
  */
 import { credentialsFilePath, hasAutoLoginCredentials } from "./auth-vault.js";
 import { CDP_PORT, PROFILE_DIR, UPSKY_LOGIN_URL, getUpskyPage } from "./chrome.js";
+import { waitForUpskyPacingSlot } from "./site/pacing.js";
 import { ensureAuthenticated, inspectPortalSession } from "./site/session.js";
 
 const page = await getUpskyPage(UPSKY_LOGIN_URL);
 await page.bringToFront();
+
+if (!/^https?:\/\/(www\.)?upsky\.pk(\/|$)/i.test(page.url())) {
+  await waitForUpskyPacingSlot();
+  await page.goto(UPSKY_LOGIN_URL, {
+    waitUntil: "domcontentloaded",
+    timeout: 30_000,
+  });
+}
 
 const session = hasAutoLoginCredentials()
   ? await ensureAuthenticated(page)

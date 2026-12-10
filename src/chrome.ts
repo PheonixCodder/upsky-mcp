@@ -52,7 +52,7 @@ export async function isCdpUp(): Promise<boolean> {
 }
 
 export async function launchDedicatedChrome(
-  initialUrl: string = UPSKY_LOGIN_URL,
+  initialUrl: string = "about:blank",
 ): Promise<void> {
   const chromePath = chromeExecutable();
   mkdirSync(PROFILE_DIR, { recursive: true });
@@ -92,13 +92,13 @@ export async function getBrowser(initialUrl?: string): Promise<Browser> {
 }
 
 export async function getUpskyPage(
-  targetUrl: string = UPSKY_DASHBOARD_URL,
+  initialLaunchUrl: string = "about:blank",
 ): Promise<Page> {
-  let b = await getBrowser(targetUrl);
+  let b = await getBrowser(initialLaunchUrl);
   let context = b.contexts()[0];
   if (!context) {
     browser = null;
-    b = await getBrowser(targetUrl);
+    b = await getBrowser(initialLaunchUrl);
     context = b.contexts()[0];
   }
   if (!context) {
@@ -113,14 +113,8 @@ export async function getUpskyPage(
 
   const anyOpenTab = context.pages().find((p) => !p.isClosed());
   if (anyOpenTab && anyOpenTab.url() === "about:blank") {
-    await anyOpenTab.goto(targetUrl, {
-      waitUntil: "domcontentloaded",
-      timeout: 30_000,
-    });
     return anyOpenTab;
   }
 
-  const page = await context.newPage();
-  await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 30_000 });
-  return page;
+  return await context.newPage();
 }

@@ -161,8 +161,24 @@ export function computeRoomTierPricing(params: {
     params.tab === "commission"
       ? Math.max(0, Math.round(params.commissionPerPersonPkr ?? 0))
       : 0;
-  const commissionDeductedPkr = Math.min(publishedBasePkr, rawDeduction);
-  const trueNetPkr = publishedBasePkr - commissionDeductedPkr;
+  const trueNetPkr = publishedBasePkr - rawDeduction;
+  if (trueNetPkr <= 0) {
+    return {
+      tier: params.tier,
+      status: "On Request",
+      publishedBasePkr,
+      commissionDeductedPkr: 0,
+      trueNetPkr: null,
+      markupPerPersonPkr: 0,
+      marginPerPersonPkr: 0,
+      retailUnitPkr: null,
+      bedsAndSeatsRequired,
+      infantTotalPkr,
+      familyTrueNetTotalPkr: null,
+      familyRetailTotalPkr: null,
+    };
+  }
+  const commissionDeductedPkr = rawDeduction;
 
   const basisPrice =
     (params.markupBasis ?? "true_net") === "published"

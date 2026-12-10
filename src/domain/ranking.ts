@@ -304,7 +304,13 @@ export const PackagesSearchFilterSchema = z.object({
     .boolean()
     .default(false)
     .describe("When true, populates flightGroups grouping matching hotel rows under their shared flight schedule."),
-  limit: z.number().int().min(1).max(300).default(50),
+  limit: z
+    .number()
+    .int()
+    .min(0)
+    .max(50000)
+    .default(50)
+    .describe("Maximum number of ranked options to return (0 returns all matched options without slicing)."),
   refresh: z
     .boolean()
     .default(false)
@@ -870,25 +876,29 @@ export function searchAndRankPackageOptions(
           : right.bandOrder;
       if (aPreferred !== bPreferred) return aPreferred - bPreferred;
       if (aNet !== bNet) return aNet - bNet;
-      return aDist - bDist;
+      if (aDist !== bDist) return aDist - bDist;
+      return a.optionKey.localeCompare(b.optionKey);
     }
 
     if (f.sortBy === "lowest_family_total") {
       if (aFam !== bFam) return aFam - bFam;
       if (aDist !== bDist) return aDist - bDist;
-      return a.departureDate.localeCompare(b.departureDate);
+      const depCmp = a.departureDate.localeCompare(b.departureDate);
+      return depCmp !== 0 ? depCmp : a.optionKey.localeCompare(b.optionKey);
     }
 
     if (f.sortBy === "nearest_haram") {
       if (aDist !== bDist) return aDist - bDist;
       if (aNet !== bNet) return aNet - bNet;
-      return a.departureDate.localeCompare(b.departureDate);
+      const depCmp = a.departureDate.localeCompare(b.departureDate);
+      return depCmp !== 0 ? depCmp : a.optionKey.localeCompare(b.optionKey);
     }
 
     if (f.sortBy === "earliest_departure") {
       const cmp = a.departureDate.localeCompare(b.departureDate);
       if (cmp !== 0) return cmp;
-      return aNet - bNet;
+      if (aNet !== bNet) return aNet - bNet;
+      return a.optionKey.localeCompare(b.optionKey);
     }
 
     if (f.sortBy === "best_value") {
@@ -901,12 +911,14 @@ export function searchAndRankPackageOptions(
           ? INF
           : bNet + bDist * 15 - (b.returnLeg?.baggageKg ?? 20) * 300;
       if (aScore !== bScore) return aScore - bScore;
-      return aNet - bNet;
+      if (aNet !== bNet) return aNet - bNet;
+      return a.optionKey.localeCompare(b.optionKey);
     }
 
     if (aNet !== bNet) return aNet - bNet;
     if (aDist !== bDist) return aDist - bDist;
-    return a.departureDate.localeCompare(b.departureDate);
+    const depCmp = a.departureDate.localeCompare(b.departureDate);
+    return depCmp !== 0 ? depCmp : a.optionKey.localeCompare(b.optionKey);
   });
 
   const advisories: string[] = [];
@@ -1054,7 +1066,9 @@ export function searchAndRankPackageOptions(
     nearMisses.push(...rawMisses.slice(0, 5).map((m) => m.item));
   }
 
-  const slicedResults = candidates.slice(0, f.limit).map((c) => c.item);
+  const limitedCandidates =
+    f.limit === 0 ? candidates : candidates.slice(0, f.limit);
+  const slicedResults = limitedCandidates.map((c) => c.item);
 
   let flightGroups: FlightGroupedPackage[] | undefined;
   if (f.groupByFlightCard) {

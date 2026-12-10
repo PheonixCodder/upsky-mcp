@@ -24,7 +24,7 @@
 ## Context-Driven & Spec-Driven Orchestration (CDD + SDD)
 
 1. **Ground Truth First**:
-   - Check [docs/CONSTITUTION.md](docs/CONSTITUTION.md) (`CONST-*` non-negotiables), [docs/OWNER_DECISIONS.md](docs/OWNER_DECISIONS.md) (`OD-01`–`OD-06`), [docs/INDEX.md](docs/INDEX.md) (Capability Atlas), [PRODUCT.md](PRODUCT.md), and [docs/journal/PROMPT_LEDGER.md](docs/journal/PROMPT_LEDGER.md).
+   - Check [docs/CONSTITUTION.md](docs/CONSTITUTION.md) (`CONST-*` non-negotiables), [docs/OWNER_DECISIONS.md](docs/OWNER_DECISIONS.md) (`OD-01`–`OD-07`), [docs/INDEX.md](docs/INDEX.md) (Capability Atlas), [PRODUCT.md](PRODUCT.md), and [docs/journal/PROMPT_LEDGER.md](docs/journal/PROMPT_LEDGER.md).
 2. **Lifecycle & Deterministic Gates**:
    - **Prompt Recording (`CONST-CDD-01`)**: Record every user prompt and task outcome in [docs/journal/PROMPT_LEDGER.md](docs/journal/PROMPT_LEDGER.md) via [prompt-ledger](.agents/skills/prompt-ledger/).
    - `/scope` -> Tracks ordered vertical slices in [docs/scope/scope.md](docs/scope/scope.md).
@@ -46,17 +46,17 @@ npm run build        # Compile TypeScript ESM to dist/
 npm run login        # Open dedicated Chrome (:9334) on https://upsky.pk/agent-login.php
 npm run discover     # Read-only empirical DOM/XHR capture of logged-in UpSky portal pages
 npm run cli -- status # Terminal CLI: status | packages | tickets | vs-ticket
-npm start            # Start upsky-mcp stdio server (10 tools + upsky://playbook)
+npm start            # Start upsky-mcp stdio server (11 tools + upsky://playbook)
 ```
 
 ## MCP Tool Surface (`src/index.ts` -> `src/core.ts`)
 
-- `upsky_status`, `upsky_wait`, `upsky_packages_search`, `upsky_packages_compare`, `upsky_package_details`, `upsky_package_vs_ticket`, `upsky_package_poster`, `upsky_tickets_search`, `upsky_format_quote`, `upsky_export_alramlah`, and resource `upsky://playbook`.
+- `upsky_status`, `upsky_wait`, `upsky_packages_search`, `upsky_packages_compare`, `upsky_package_details`, `upsky_package_vs_ticket`, `upsky_package_poster`, `upsky_tickets_search`, `upsky_format_quote`, `upsky_export_alramlah` (`al-ramlah-vendor-sync/v2`), `upsky_push_alramlah` (`POST /api/admin/vendor-sync`), and resource `upsky://playbook`.
 
 ## Specs, Journal & Governance Artifacts
 
 - **Constitution & Invariants (`CONST-*`)**: [docs/CONSTITUTION.md](docs/CONSTITUTION.md)
-- **Ratified Owner Decisions (`OD-01`–`OD-06`)**: [docs/OWNER_DECISIONS.md](docs/OWNER_DECISIONS.md)
+- **Ratified Owner Decisions (`OD-01`–`OD-07`)**: [docs/OWNER_DECISIONS.md](docs/OWNER_DECISIONS.md)
 - **Capability-to-Code-to-Test Atlas**: [docs/INDEX.md](docs/INDEX.md)
 - **Product Truth**: [PRODUCT.md](PRODUCT.md)
 - **Living Scope & Spec Template**: [docs/scope/scope.md](docs/scope/scope.md) & [docs/specs/_TEMPLATE.md](docs/specs/_TEMPLATE.md)
@@ -65,10 +65,11 @@ npm start            # Start upsky-mcp stdio server (10 tools + upsky://playbook
 ## Core Rules (Summary — Full Registry in `docs/CONSTITUTION.md`)
 
 - **Zero Booking / Financial Mutation (`CONST-SEC-01`)**: Never click or submit `Book Now`, PNR holds, or `Make TopUp` on `upsky.pk`.
-- **Zero Credential / Cookie Leakage (`CONST-SEC-02`)**: Store optional auto-login secrets strictly in `~/.upsky-mcp/.env` outside the repository; scrub passwords, emails, agent codes, tokens, and `PHPSESSID` from logs and fixtures.
-- **Client Wholesale & Commission Redaction (`CONST-SEC-03`)**: Strip `trueNetPkr`, `commissionPkr`, and supplier `AG#` codes from all client-facing WhatsApp/pilgrim quote outputs.
+- **Zero Credential / Cookie Leakage (`CONST-SEC-02`)**: Store optional auto-login & Al Ramlah sync secrets (`UPSKY_*`, `ALRAMLAH_SYNC_TOKEN`) strictly in `~/.upsky-mcp/.env` outside the repository (or runtime env); scrub passwords, emails, agent codes, `ALRAMLAH_SYNC_TOKEN`, `Bearer` headers, tokens, and `PHPSESSID` from logs and fixtures.
+- **Client Wholesale Redaction vs. B2B Sync (`CONST-SEC-03`, `OD-07`)**: Strip `trueNetPkr`, `commissionPkr`, and supplier `AG#`/`UPV` codes from all client-facing WhatsApp/pilgrim quote outputs (`upsky_format_quote`); emit `al-ramlah-vendor-sync/v2` `trueNetPkr` (`packages[]` + `tickets[]`) exclusively via agency-internal `upsky_export_alramlah` / `upsky_push_alramlah` to allowlisted Al Ramlah `/api/admin/vendor-sync` URLs (never `upsky.pk`).
 - **100% Zod & Strict TypeScript (`CONST-SEC-04`)**: Validate every MCP input, HTTP payload, and scraped record with `zod`; `0` `any`, `@ts-ignore`, `@ts-expect-error`, or `eslint-disable`. Clean `stdout` (stderr logging only).
 - **Cross-Tab True-Net & Family Math (`CONST-DOM-01`..`02`)**: Normalize `Non-Commission` and `Commission` (`price - commission`) into `trueNetPkr`, preserve `0`-priced room tiers as `"On Request"`, and count `Adults + Children` for beds/seats (`Infants = 0` beds/`0` seats + `infantPricePkr`).
+- **Anti-Burst Pacing & 60-Minute Circuit Breaker (`CONST-SYNC-02`)**: `src/site/pacing.ts` enforces `concurrency = 1`, `5,000–9,000ms` human jitter between consecutive `gotoAuthenticatedPortalUrl` page loads (`0ms` in `VITEST` unless testing pacing), `0` retries + persistent 60-minute `~/.upsky-mcp/cooldown.json` on HTTP `429/403/502/503/504` or `captchaFrame` challenges, and single-page `groups=all` default on `upsky_export_alramlah` (`sweepAllTicketCategories: false`).
 
 ## Reference repositories ([services/](services/))
 
@@ -79,4 +80,4 @@ npm start            # Start upsky-mcp stdio server (10 tools + upsky://playbook
 - **SDD & CDD Workflow (`jsmastery-pro/skills`)**: [scope](.agents/skills/scope/), [architect](.agents/skills/architect/), [audit](.agents/skills/audit/), [develop](.agents/skills/develop/), [check](.agents/skills/check/), [test](.agents/skills/test/), [debug](.agents/skills/debug/), [document](.agents/skills/document/), [sync](.agents/skills/sync/)
 - **UpSky Domain & Governance**: [upsky-portal-dom](.agents/skills/upsky-portal-dom/), [prompt-ledger](.agents/skills/prompt-ledger/)
 
-_Synchronized through Final Production Certification (`Spec 0009`, Session 01)._
+_Synchronized through Anti-Burst Pacing & 60-Minute Circuit Breaker (`Spec 0011`, `Al Ramlah Spec 0044 / OD-13`, Session 03)._

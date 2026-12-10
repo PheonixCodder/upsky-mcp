@@ -19,6 +19,8 @@ A local TypeScript MCP server and CLI for Al Ramlah Travels that drives the UpSk
 | 8 | Smart multi-room search, distance tiers, margin guard & selective posters | Slice 6 | done |
 | 9 | Production hardening, alias intelligence & complete ticket/itinerary parity | Slice 7 | done |
 | 10 | Directional routing, return deadlines, hotel blacklists & land-cost evaluator | Slice 8 | done |
+| 11 | Unified Al Ramlah Vendor Sync v2 (`packages[]` + `tickets[]` true-net push) | Slice 9 | done |
+| 12 | Anti-burst pacing, 60-minute circuit breaker & single-page ticket default | Slice 10 | done |
 
 ## Foundations
 
@@ -157,3 +159,33 @@ spec [0009](docs/specs/0009-directional-routing-deadlines-and-land-cost-parity/i
   - [x] Milestone 3: Wire 10th MCP tool `upsky_package_vs_ticket` across `core.ts`, `remote.ts`, `index.ts`, `cli.ts`, and `playbook.ts` + Vitest & live portal certification
 - [x] Verify it: `/check verify directional routing, deadlines & land-cost parity`
 - [x] Test it: `/test directional routing, deadlines & land-cost parity`
+
+
+## Slice 9: Unified Al Ramlah Vendor Sync v2 (`packages[]` + `tickets[]` true-net push)
+
+### 11. Unified Al Ramlah Vendor Sync v2 (`packages[]` + `tickets[]` true-net push) · done
+
+Ratify `OD-07` and upgrade `upsky-mcp` to emit and push the canonical `al-ramlah-vendor-sync/v2` contract (`packages[]` + `tickets[]` with true wholesale net PKR `trueNetPkr`) into Al Ramlah Travels (`POST /api/admin/vendor-sync`) via `upsky_export_alramlah` (v2) and new 11th MCP tool `upsky_push_alramlah`, while enforcing URL allowlisting (never `upsky.pk`), `ALRAMLAH_SYNC_TOKEN` scrubbing, and 100% client quote redaction (`CONST-SEC-03`).
+**Done when:** `buildAlRamlahVendorSyncV2`, `pushAlRamlahVendorSync`, all 6 ticket tab mappings, `upsky_export_alramlah` v2, and `upsky_push_alramlah` pass Vitest, strict TS/ESLint, build, and `8/8` `cdd:check` gates.
+spec [0010](docs/specs/0010-alramlah-vendor-sync-v2/index.md) · code in `src/formatters/alramlah-studio.ts`, `src/auth-vault.ts`, `src/logger.ts`, `src/core.ts`, `src/remote.ts`, `src/index.ts`
+
+- [x] Design it (spec): `/architect al-ramlah-vendor-sync v2`
+- [x] Build it: `/develop al-ramlah-vendor-sync v2`
+  - [x] Milestone 1: `loadAlRamlahSyncConfig()`, `logger.ts` token/Bearer scrubbing & IATA metadata helpers (`auth-vault.ts`, `logger.ts`, `aliases.ts`)
+  - [x] Milestone 2: Canonical `AlRamlahVendorSyncPayloadV2` Zod schema, `buildAlRamlahVendorSyncV2()` & URL-allowlisted `pushAlRamlahVendorSync()` (`alramlah-studio.ts`)
+  - [x] Milestone 3: Upgrade `upsky_export_alramlah` & wire 11th MCP tool `upsky_push_alramlah` across `core.ts`, `remote.ts`, `index.ts`, `playbook.ts` + Vitest & `OD-07` governance
+- [x] Verify it: `/check verify al-ramlah-vendor-sync v2`
+- [x] Test it: `/test al-ramlah-vendor-sync v2`
+
+## Slice 10: Anti-burst pacing, 60-minute circuit breaker & single-page ticket default
+
+### 12. Anti-burst pacing, 60-minute circuit breaker & single-page ticket default · done
+
+Harden `upsky-mcp` for `Spec 0044` (`CONST-SYNC-02` / `OD-13`) via `src/site/pacing.ts` (`concurrency = 1`, `5–9s` randomized human jitter between consecutive `gotoAuthenticatedPortalUrl` page loads, persistent 60-minute `~/.upsky-mcp/cooldown.json` circuit breaker with `0` retries on `429/403/502/503/504` or `captchaFrame`), expose `cooldown` on `StatusResult`, and default `upsky_export_alramlah` to a single `groups=all` fetch (`sweepAllTicketCategories: false`).
+**Done when:** `tests/pacing.test.ts` verifies jitter, 60-minute cooldown trips, single-page `"all"` default vs 6-tab opt-in, and all 5 gates (`typecheck`, `lint`, `test`, `cdd:check`, `build`) pass.
+spec [0011](docs/specs/0011-pacing-and-circuit-breaker/index.md) · code in `src/site/pacing.ts`, `src/site/session.ts`, `src/core.ts`
+
+- [x] Design it (spec): `/architect pacing & circuit breaker`
+- [x] Build it: `/develop pacing & circuit breaker`
+- [x] Verify it: `/check verify pacing & circuit breaker`
+- [x] Test it: `/test pacing & circuit breaker`

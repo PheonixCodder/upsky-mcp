@@ -8,6 +8,7 @@ import {
   type MarkupConfig,
 } from "../domain/pricing.js";
 import { OUTPUT_ROOT, formatPktTimestamp } from "../platform.js";
+import { assertUpskyCircuitClosed } from "./pacing.js";
 import { SELECTORS } from "./selectors.js";
 import { gotoAuthenticatedPortalUrl } from "./session.js";
 
@@ -98,6 +99,7 @@ export async function exportPackagePoster(
   const numericId = normalizeNumericPackageId(parsed.packageId);
 
   return withBrowserPageLock(async () => {
+    assertUpskyCircuitClosed();
     const page = await getUpskyPage();
 
     const mt = parsed.markup.type === "percent" ? "percent" : "fixed";
@@ -146,7 +148,10 @@ export async function exportPackagePoster(
         document
           .querySelectorAll<HTMLElement>("#ptable td.p[data-base]")
           .forEach((td) => {
-            const baseVal = Number.parseInt(td.dataset.base ?? "0", 10);
+            const baseVal = Number.parseInt(
+              (td.dataset.base ?? "0").replace(/,/g, ""),
+              10,
+            );
             if (!Number.isFinite(baseVal) || baseVal <= 0) {
               td.textContent = "On Request";
             }
@@ -226,9 +231,23 @@ export async function exportPackagePoster(
             keep = false;
           }
           if (keep && filterCfg.maxDistanceM !== null) {
-            const distMatches = Array.from(
-              rowText.matchAll(/(\d+)\s*m\b/gi),
-            ).map((m) => Number.parseInt(m[1] ?? "0", 10));
+            const mDistances = Array.from(
+              rowText.matchAll(/(\d+(?:,\d{3})*)\s*m(?:eters?|trs?)?\b/gi),
+            ).map((m) =>
+              Number.parseInt((m[1] ?? "0").replace(/,/g, ""), 10),
+            );
+            const kmDistances = Array.from(
+              rowText.matchAll(
+                /(\d+(?:,\d{3})*(?:\.\d+)?)\s*km\b/gi,
+              ),
+            ).map((m) =>
+              Math.round(
+                Number.parseFloat((m[1] ?? "0").replace(/,/g, "")) * 1_000,
+              ),
+            );
+            const distMatches = [...mDistances, ...kmDistances].filter(
+              (d) => Number.isFinite(d) && d > 0,
+            );
             if (
               distMatches.length > 0 &&
               Math.max(...distMatches) > filterCfg.maxDistanceM

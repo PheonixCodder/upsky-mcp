@@ -1,7 +1,16 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, renameSync, statSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
-import { basename, extname, join } from "node:path";
+import { basename, dirname, extname, join } from "node:path";
 
 export const IS_MAC = process.platform === "darwin";
 export const IS_WIN = process.platform === "win32";
@@ -10,6 +19,41 @@ export const HOME_DIR =
   process.env.UPSKY_MCP_HOME ?? join(homedir(), ".upsky-mcp");
 export const OUTPUT_ROOT =
   process.env.UPSKY_MCP_OUTPUT ?? join(homedir(), "upsky-mcp-out");
+
+/**
+ * Atomically writes UTF-8 text to disk via a temporary sibling file + rename,
+ * falling back to copyFileSync + unlinkSync when Windows AV/readers raise EPERM/EACCES/EBUSY.
+ */
+export function atomicWriteFileSync(
+  filePath: string,
+  content: string,
+  mode: number = 0o600,
+): void {
+  mkdirSync(dirname(filePath), { recursive: true });
+  const suffix = `${process.pid}.${Date.now()}.${randomBytes(4).toString("hex")}.tmp`;
+  const tmpPath = `${filePath}.${suffix}`;
+  writeFileSync(tmpPath, content, { encoding: "utf8", mode });
+  try {
+    renameSync(tmpPath, filePath);
+  } catch (err: unknown) {
+    const code = (err as { code?: string } | null)?.code;
+    if (code === "EPERM" || code === "EACCES" || code === "EBUSY") {
+      copyFileSync(tmpPath, filePath);
+      try {
+        unlinkSync(tmpPath);
+      } catch {
+        // Best-effort temp cleanup
+      }
+      return;
+    }
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // Best-effort temp cleanup
+    }
+    throw err;
+  }
+}
 
 export function formatPktTimestamp(date: Date = new Date()): string {
   const parts = new Intl.DateTimeFormat("en-CA", {
@@ -20,11 +64,15 @@ export function formatPktTimestamp(date: Date = new Date()): string {
     hour: "2-digit",
     minute: "2-digit",
     second: "2-digit",
-    hour12: false,
+    hourCycle: "h23",
   }).formatToParts(date);
   const pick = (type: Intl.DateTimeFormatPartTypes) =>
     parts.find((p) => p.type === type)?.value ?? "00";
-  return `${pick("year")}-${pick("month")}-${pick("day")} ${pick("hour")}:${pick("minute")}:${pick("second")} PKT`;
+  const rawHour = Number.parseInt(pick("hour"), 10);
+  const hour = Number.isFinite(rawHour)
+    ? String(rawHour % 24).padStart(2, "0")
+    : "00";
+  return `${pick("year")}-${pick("month")}-${pick("day")} ${hour}:${pick("minute")}:${pick("second")} PKT`;
 }
 
 export function chromeExecutable(): string {
