@@ -12,9 +12,11 @@ import { assertUpskyCircuitClosed } from "./pacing.js";
 import { SELECTORS } from "./selectors.js";
 import { gotoAuthenticatedPortalUrl } from "./session.js";
 
+export const QA_PLACEHOLDER_HOTEL_RE = /^(?:abc|xyz)\b|\btesting\b/i;
+
 export const ScrapedHotelRateSchema = z.object({
   vendorHotelRef: z.string().min(1),
-  name: z.string().min(1),
+  name: z.string().trim().min(1).max(160),
   city: z.enum(["makkah", "madinah"]),
   stars: z.number().nullable(),
   distanceMeters: z.number().nullable(),
@@ -182,6 +184,7 @@ export function parseHotelRatesHtml(
     if (
       cleaned.isBlank ||
       cleaned.cleanName.length < 3 ||
+      QA_PLACEHOLDER_HOTEL_RE.test(cleaned.cleanName) ||
       /^(?:hotel\s*name|sr\.?\s*no|city|distance|rate|price|actions?)$/i.test(
         cleaned.cleanName,
       )

@@ -328,13 +328,9 @@ function cleanBalancedHotelGroup(
   return fullMatch;
 }
 
-/**
- * Canonical UpSky hotel name cleaner shared across packages, hotel catalog, and hotel-rate pages (E-091).
- * Strips stars (`5*`), parenthetical distance/shuttle tags (`(550m)`, `(Shuttle)`), UpSky's `"Hotel + Hotel n"` bug,
- * and `"or similar"` suffixes (including parenthetical `"(OR SIMILAR)"` and mixed `"(550m, or similar)"`)
- * into `{ cleanName, orSimilar, isBlank }`.
- */
-export function cleanCatalogHotelName(raw: string): {
+const SPLIT_HOTEL_SEPARATOR_RE = /\s*\+\s*|\s+[x×]\s+/i;
+
+function cleanSingleHotelSegment(raw: string): {
   cleanName: string;
   orSimilar: boolean;
   isBlank: boolean;
@@ -344,19 +340,10 @@ export function cleanCatalogHotelName(raw: string): {
     return { cleanName: "", orSimilar: false, isBlank: true };
   }
 
-  // Deduplicate UpSky's `"Hotel Name + Hotel Name n"` repetition
-  const plusParts = collapsed.split(/\s*\+\s*/);
-  const deduped =
-    plusParts.length === 2 &&
-    plusParts[0]!.replace(/\s+n$/i, "").trim().toLowerCase() ===
-      plusParts[1]!.replace(/\s+n$/i, "").trim().toLowerCase()
-      ? plusParts[0]!.replace(/\s+n$/i, "").trim()
-      : collapsed;
-
   const orSimilar =
-    OR_SIMILAR_DETECT_RE.test(deduped) || OR_SIMILAR_SUFFIX_RE.test(deduped);
+    OR_SIMILAR_DETECT_RE.test(collapsed) || OR_SIMILAR_SUFFIX_RE.test(collapsed);
 
-  let cleaned = deduped;
+  let cleaned = collapsed;
   for (let pass = 0; pass < 3; pass++) {
     const next = cleaned
       .replace(/\(([^()]*)\)/g, (full, inner: string) =>
@@ -378,14 +365,15 @@ export function cleanCatalogHotelName(raw: string): {
       /(?:^|\s)[1-5]\s*(?:★|☆|-?\s*stars?\b|\*(?=\s|$|[),.;:]))/gi,
       " ",
     )
-    .replace(/\s+n$/i, "")
     .replace(/^[\s–—/|,:;)\]-]+/, "")
     .replace(/[\s–—/|,:;([-]+$/, "")
     .replace(/\s+/g, " ")
+    .trim()
+    .replace(/\s+n$/i, "")
     .trim();
 
-  if (cleaned.length > 200) {
-    cleaned = cleaned.slice(0, 200).trim();
+  if (cleaned.length > 160) {
+    cleaned = cleaned.slice(0, 160).trim();
   }
 
   const isBlank = isBlankHotelName(cleaned);
@@ -394,4 +382,54 @@ export function cleanCatalogHotelName(raw: string): {
     orSimilar,
     isBlank,
   };
+}
+
+/**
+ * Canonical UpSky hotel name cleaner shared across packages, hotel catalog, and hotel-rate pages (E-091, Spec 0064 MCP-10).
+ * Strips stars (`5*`), parenthetical distance/shuttle tags (`(550m)`, `(Shuttle)`), UpSky's `"Hotel + Hotel n"` repetition,
+ * mid-string `"Hotel A n + Hotel B n"` / `" x "` dual-hotel separators, and `"or similar"` suffixes
+ * (including parenthetical `"(OR SIMILAR)"` and mixed `"(550m, or similar)"`) into `{ cleanName, orSimilar, isBlank }`.
+ */
+export function cleanCatalogHotelName(raw: string): {
+  cleanName: string;
+  orSimilar: boolean;
+  isBlank: boolean;
+} {
+  const collapsed = raw.replace(/\s+/g, " ").trim();
+  if (isBlankHotelName(collapsed)) {
+    return { cleanName: "", orSimilar: false, isBlank: true };
+  }
+
+  const splitParts = collapsed
+    .split(SPLIT_HOTEL_SEPARATOR_RE)
+    .map((part) => part.replace(/\s+n$/i, "").trim())
+    .filter((part) => part.length > 0);
+
+  if (splitParts.length >= 2) {
+    let anyOrSimilar = false;
+    const dedupedNames: string[] = [];
+    const seenLower = new Set<string>();
+    for (const part of splitParts) {
+      const seg = cleanSingleHotelSegment(part);
+      if (seg.orSimilar) anyOrSimilar = true;
+      if (seg.isBlank || !seg.cleanName) continue;
+      const key = seg.cleanName.toLowerCase();
+      if (!seenLower.has(key)) {
+        seenLower.add(key);
+        dedupedNames.push(seg.cleanName);
+      }
+    }
+    let joined = dedupedNames.join(" + ").trim();
+    if (joined.length > 160) {
+      joined = joined.slice(0, 160).trim();
+    }
+    const isBlank = isBlankHotelName(joined);
+    return {
+      cleanName: isBlank ? "" : joined,
+      orSimilar: anyOrSimilar,
+      isBlank,
+    };
+  }
+
+  return cleanSingleHotelSegment(collapsed);
 }

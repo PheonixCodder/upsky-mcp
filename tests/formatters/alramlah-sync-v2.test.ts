@@ -183,7 +183,7 @@ describe("Spec 0010 Al Ramlah Vendor Sync v2 contract, config & push client", ()
       arrivalTime: "11:35 AM",
       baggage: "30 KG",
     });
-    // Non-Commission: commission is NOT subtracted; Double=0 becomes null ("On Request")
+    // Non-Commission: commission is NOT subtracted; Double=0 becomes null ("On Request"); infant defaults to PKR 72,000 (Spec 0064 MCP-02)
     expect(pkg683Row999.trueNetPkr).toEqual({
       sharing: 239_800,
       quint: null,
@@ -191,7 +191,7 @@ describe("Spec 0010 Al Ramlah Vendor Sync v2 contract, config & push client", ()
       triple: 268_000,
       double: null,
       childWithoutBed: null,
-      infant: null,
+      infant: 72_000,
     });
 
     // Commission card UPV690: published 253,000 - 9,500 = 243,500 (identical whether pre-applied or applied in builder!)
@@ -211,13 +211,15 @@ describe("Spec 0010 Al Ramlah Vendor Sync v2 contract, config & push client", ()
       triple: 262_500,
       double: 300_500,
       childWithoutBed: null,
-      infant: null,
+      infant: 72_000,
     });
     expect(pkg690Pre.trueNetPkr).toEqual(pkg690Zero.trueNetPkr);
   });
 
   it("maps all 6 UpSky ticket tabs (umrah, ksa, uae, oman, bahrain, uk) into canonical v2 ticket categories (AC-3)", () => {
-    const parsedFromHtml = parseTicketsHtml(ticketsHtml, "umrah");
+    const parsedFromHtml = parseTicketsHtml(ticketsHtml, "umrah", {
+      todayPkt: "2026-12-01",
+    });
     const umrahFromFixture = parsedFromHtml.find((t) => t.groupId === "3641")!;
 
     const allSixTickets: TicketSyncInput[] = [
@@ -310,6 +312,7 @@ describe("Spec 0010 Al Ramlah Vendor Sync v2 contract, config & push client", ()
     const payload = buildAlRamlahVendorSyncV2({
       tickets: allSixTickets,
       exportedAtIso: "2026-11-27T18:05:00.000Z",
+      todayPkt: "2026-12-01",
     });
 
     expect(AlRamlahVendorSyncPayloadV2Schema.safeParse(payload).success).toBe(
@@ -545,10 +548,14 @@ describe("Spec 0010 Al Ramlah Vendor Sync v2 contract, config & push client", ()
       }),
     );
 
-    const unlimitedTickets = searchGroupTickets(manyTickets, {
-      includeCallNow: true,
-      limit: 0,
-    });
+    const unlimitedTickets = searchGroupTickets(
+      manyTickets,
+      {
+        includeCallNow: true,
+        limit: 0,
+      },
+      { todayPkt: "2026-12-01" },
+    );
     expect(unlimitedTickets.matchedCount).toBe(250);
     expect(unlimitedTickets.results).toHaveLength(250);
     expect(

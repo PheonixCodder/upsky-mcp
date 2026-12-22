@@ -164,6 +164,9 @@ export async function startCoordinatorServer(
       server,
       close: () =>
         new Promise<void>((resolve) => {
+          if (typeof server.closeIdleConnections === "function") {
+            server.closeIdleConnections();
+          }
           server.close(() => {
             try {
               if (

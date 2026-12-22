@@ -47,7 +47,9 @@ describe("Empirical UpSky HTML parsers (Full Umrah Packages & Group Tickets v2)"
   });
 
   it("extracts round-trip Umrah and one-way UAE group tickets with infant fares and live remaining seats", () => {
-    const tickets = parseTicketsHtml(ticketsHtml, "all");
+    const tickets = parseTicketsHtml(ticketsHtml, "all", {
+      todayPkt: "2026-12-01",
+    });
     expect(tickets).toHaveLength(4);
 
     const svFirst = tickets[0]!;
@@ -68,11 +70,15 @@ describe("Empirical UpSky HTML parsers (Full Umrah Packages & Group Tickets v2)"
     expect(oneWay.adultFarePkr).toBe(68_500);
 
     // Search for family of 2 adults + 1 child + 1 infant requiring >= 3 seats on LHE-JED-LHE
-    const filtered = searchGroupTickets(tickets, {
-      sector: "LHE-JED-LHE",
-      pax: { adults: 2, children: 1, infants: 1 },
-      markup: { type: "fixed_pkr", value: 3_000 },
-    });
+    const filtered = searchGroupTickets(
+      tickets,
+      {
+        sector: "LHE-JED-LHE",
+        pax: { adults: 2, children: 1, infants: 1 },
+        markup: { type: "fixed_pkr", value: 3_000 },
+      },
+      { todayPkt: "2026-12-01" },
+    );
     // AG#3640 has only 1 seat available, so only AG#3641 (14 seats) matches!
     expect(filtered.matchedCount).toBe(1);
     expect(filtered.results[0]?.groupId).toBe("3641");
@@ -98,7 +104,9 @@ describe("Empirical UpSky HTML parsers (Full Umrah Packages & Group Tickets v2)"
         </tbody>
       </table>
     `;
-    const compactRows = parseCompactViewTicketsHtml(compactHtml);
+    const compactRows = parseCompactViewTicketsHtml(compactHtml, {
+      todayPkt: "2026-12-01",
+    });
     expect(compactRows).toHaveLength(1);
     expect(compactRows[0]).toMatchObject({
       groupId: "9912",

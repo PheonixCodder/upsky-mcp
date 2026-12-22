@@ -30,7 +30,7 @@ import {
   type MarkupConfig,
 } from "../domain/pricing.js";
 import { logger } from "../logger.js";
-import { formatPktTimestamp } from "../platform.js";
+import { formatPktTimestamp, getTodayPktIsoDate } from "../platform.js";
 import { extractElementsByClass } from "./packages.js";
 import { assertUpskyCircuitClosed } from "./pacing.js";
 import {
@@ -438,7 +438,9 @@ function isLateNightOrEarlyDawn(
 export function parseTicketsHtml(
   html: string,
   category: TicketCategory = "umrah",
+  options?: { todayPkt?: string },
 ): GroupTicketRow[] {
+  const todayPkt = options?.todayPkt ?? getTodayPktIsoDate();
   const containers = extractElementsByClass(html, "div", "groups-container");
   const rows: GroupTicketRow[] = [];
 
@@ -483,6 +485,14 @@ export function parseTicketsHtml(
         parseHumanDateToIso(depDateAttr) ??
         "";
       if (!isValidIsoCalendarDate(outboundDate)) continue;
+      if (outboundDate < todayPkt) {
+        logger.warn("Skipping expired UpSky group ticket with outboundDate < todayPKT", {
+          sector: containerSector,
+          outboundDate,
+          todayPkt,
+        });
+        continue;
+      }
 
       const departureDayOfWeek = getIsoDayOfWeek(outboundDate);
       const rawReturnDate = dateLines[1] ? parseDmyDashToIso(dateLines[1]) : null;
@@ -639,6 +649,7 @@ export function parseTicketsHtml(
 export function searchGroupTickets(
   tickets: GroupTicketRow[],
   rawFilters: TicketsSearchFilter = {},
+  options?: { todayPkt?: string },
 ): {
   totalScanned: number;
   matchedCount: number;
@@ -647,6 +658,7 @@ export function searchGroupTickets(
   results: PricedGroupTicket[];
 } {
   const f = TicketsSearchFilterSchema.parse(rawFilters);
+  const todayPkt = options?.todayPkt ?? getTodayPktIsoDate();
   const seatsRequired = f.minSeats ?? f.pax.adults + f.pax.children;
 
   const effectiveMarkup: MarkupConfig =
@@ -678,6 +690,7 @@ export function searchGroupTickets(
 
   for (const row of tickets) {
     if (row.currency !== "PKR") continue;
+    if (row.outboundDate < todayPkt) continue;
     if (!f.includeCallNow && row.bookingStatus !== "bookable") continue;
     if (f.tripType === "round_trip" && !row.isRoundTrip) continue;
     if (f.tripType === "one_way" && row.isRoundTrip) continue;
@@ -956,12 +969,16 @@ export function clearTicketsCache(): void {
  * Fallback parser for `https://upsky.pk/compact_view.php` (Spec 0004, 0010+).
  * Tries standard `.groups-container` parsing first, then falls back to compact table `<tr>` rows with `.booknow`/`.callnow`.
  */
-export function parseCompactViewTicketsHtml(html: string): GroupTicketRow[] {
-  const standardRows = parseTicketsHtml(html, "all");
+export function parseCompactViewTicketsHtml(
+  html: string,
+  options?: { todayPkt?: string },
+): GroupTicketRow[] {
+  const standardRows = parseTicketsHtml(html, "all", options);
   if (standardRows.length > 0) {
     return standardRows;
   }
 
+  const todayPkt = options?.todayPkt ?? getTodayPktIsoDate();
   const rows: GroupTicketRow[] = [];
   const trMatches = html.match(/<tr\b[^>]*>[\s\S]*?<\/tr>/gi) ?? [];
 
@@ -1027,6 +1044,14 @@ export function parseCompactViewTicketsHtml(html: string): GroupTicketRow[] {
       parseHumanDateToIso(depAttr) ??
       "";
     if (!isValidIsoCalendarDate(outboundDate)) continue;
+    if (outboundDate < todayPkt) {
+      logger.warn("Skipping expired compact_view ticket with outboundDate < todayPKT", {
+        sector,
+        outboundDate,
+        todayPkt,
+      });
+      continue;
+    }
 
     const rawReturnDate =
       (dateLines[1] ? parseDmyDashToIso(dateLines[1]) : null) ??
