@@ -11,12 +11,21 @@ import {
   normalizeTo24hTime,
   resolveReturnDateWithRollover,
 } from "../domain/normalize.js";
-import type { RoomTier } from "../domain/pricing.js";
+import {
+  DEFAULT_UPSKY_INFANT_NET_PKR,
+  type RoomTier,
+} from "../domain/pricing.js";
 import type { RankedPackageOption } from "../domain/ranking.js";
 import { logger, redactSecrets } from "../logger.js";
-import { formatPktTimestamp } from "../platform.js";
-import type { UmrahPackageCard } from "../site/packages.js";
+import { formatPktTimestamp, getTodayPktIsoDate } from "../platform.js";
+import {
+  TRANSPORT_NEGATION_RE,
+  type HotelStaySegment,
+  type UmrahPackageCard,
+} from "../site/packages.js";
 import type { GroupTicketRow } from "../site/tickets.js";
+
+export { DEFAULT_UPSKY_INFANT_NET_PKR };
 
 export interface AlRamlahStudioPackageRecord {
   slug: string;
@@ -163,13 +172,45 @@ const IsoCalendarDateSchema = z
     "Must be a real Gregorian calendar date (YYYY-MM-DD)",
   );
 
-export const AlRamlahVendorSyncHotelV2Schema = z.object({
-  name: z.string().trim().min(1).max(200),
-  stars: z.number().int().min(1).max(5).nullable(),
+export const MAX_VENDOR_SYNC_HOTEL_NAME_LENGTH = 160;
+
+const NullableAirlineCodeSchema = z
+  .string()
+  .trim()
+  .toUpperCase()
+  .transform((v) => (v === "" ? null : v))
+  .nullable()
+  .refine(
+    (v) => v === null || /^[A-Z0-9]{2,3}$/.test(v),
+    "Airline code must be 2–3 alphanumeric IATA/ICAO characters",
+  );
+
+export const AlRamlahVendorSyncStayV2Schema = z.object({
+  leg: z.number().int().positive(),
+  city: z.enum(["makkah", "madinah"]),
+  hotelName: z.string().trim().min(1).max(MAX_VENDOR_SYNC_HOTEL_NAME_LENGTH),
+  stars: z.number().finite().min(0).max(7).nullable(),
   distanceMeters: z.number().int().min(0).max(50_000).nullable(),
   isShuttle: z.boolean(),
   orSimilar: z.boolean().optional(),
+  nights: z.number().int().min(0).max(90),
+});
+
+export type AlRamlahVendorSyncStayV2 = z.infer<
+  typeof AlRamlahVendorSyncStayV2Schema
+>;
+
+export const AlRamlahVendorSyncHotelV2Schema = z.object({
+  name: z.string().trim().min(1).max(MAX_VENDOR_SYNC_HOTEL_NAME_LENGTH),
+  stars: z.number().finite().min(0).max(7).nullable(),
+  distanceMeters: z.number().int().min(0).max(50_000).nullable(),
+  isShuttle: z.boolean(),
   road: z.string().trim().max(160).nullable(),
+  orSimilar: z.boolean().optional(),
+  googleMapsUrl: z.string().trim().max(2048).nullable().optional(),
+  latitude: z.number().finite().min(-90).max(90).nullable().optional(),
+  longitude: z.number().finite().min(-180).max(180).nullable().optional(),
+  vendorHotelRef: z.string().trim().min(1).max(160).optional(),
 });
 
 export const AlRamlahVendorSyncHotelOptionV2Schema = z.object({
@@ -177,24 +218,9 @@ export const AlRamlahVendorSyncHotelOptionV2Schema = z.object({
   title: z.string().trim().min(1).max(240),
   makkahNights: z.number().int().min(0).max(90),
   madinahNights: z.number().int().min(0).max(90),
-  makkahHotel: z.object({
-    name: z.string().trim().min(1).max(200),
-    stars: z.number().int().min(1).max(5).nullable(),
-    distanceMeters: z.number().int().min(0).max(50_000).nullable(),
-    isShuttle: z.boolean(),
-    orSimilar: z.boolean().optional(),
-    road: z.string().trim().max(160).nullable(),
-  }),
-  madinahHotel: z
-    .object({
-      name: z.string().trim().min(1).max(200),
-      stars: z.number().int().min(1).max(5).nullable(),
-      distanceMeters: z.number().int().min(0).max(50_000).nullable(),
-      isShuttle: z.boolean(),
-      orSimilar: z.boolean().optional(),
-      road: z.string().trim().max(160).nullable(),
-    })
-    .nullable(),
+  makkahHotel: AlRamlahVendorSyncHotelV2Schema,
+  madinahHotel: AlRamlahVendorSyncHotelV2Schema.nullable(),
+  stays: z.array(AlRamlahVendorSyncStayV2Schema).max(20).optional(),
   trueNetPkr: z.object({
     sharing: PositiveNetOrNullSchema,
     quint: PositiveNetOrNullSchema,
@@ -212,13 +238,17 @@ export type AlRamlahVendorSyncHotelOptionV2 = z.infer<
 
 export const AlRamlahVendorSyncCalculatorCatalogHotelV2Schema = z.object({
   vendorHotelRef: z.string().trim().min(1).max(160),
-  name: z.string().trim().min(1).max(200),
+  name: z.string().trim().min(1).max(MAX_VENDOR_SYNC_HOTEL_NAME_LENGTH),
   city: z.enum(["makkah", "madinah"]),
   stars: z.number().finite().min(0).max(7).nullable(),
   distanceMeters: z.number().int().min(0).max(50_000).nullable(),
   isShuttle: z.boolean(),
   orSimilar: z.boolean().optional(),
   road: z.string().trim().max(160).nullable(),
+  googleMapsUrl: z.string().trim().max(2048).nullable().optional(),
+  latitude: z.number().finite().min(-90).max(90).nullable().optional(),
+  longitude: z.number().finite().min(-180).max(180).nullable().optional(),
+  images: z.array(z.string().trim().min(1).max(2048)).max(50).optional(),
   sharingNetNightlyPkr: PositiveNetOrNullSchema.optional(),
   privateRoomNetNightlyPkr: PositiveNetOrNullSchema.optional(),
 });
@@ -272,13 +302,14 @@ export const AlRamlahVendorSyncPackageV2Schema = z
     returnAirportCode: z.string().trim().max(8).nullable(),
     sectorSummary: z.string().trim().min(1).max(120),
     airlineName: z.string().trim().min(1).max(120),
-    airlineIataCode: z.string().trim().max(3).nullable(),
+    airlineIataCode: NullableAirlineCodeSchema,
     outboundFlight: z
       .object({
         flightNumber: z.string().trim().min(1).max(32),
         departureDate: IsoCalendarDateSchema,
         departureTime: z.string().trim().max(32).nullable(),
         arrivalTime: z.string().trim().max(32).nullable(),
+        arrivesNextDay: z.boolean().optional(),
         baggage: z.string().trim().max(160).nullable(),
         mealIncluded: z.boolean().nullable(),
         isDirect: z.boolean(),
@@ -290,15 +321,21 @@ export const AlRamlahVendorSyncPackageV2Schema = z
         departureDate: IsoCalendarDateSchema,
         departureTime: z.string().trim().max(32).nullable(),
         arrivalTime: z.string().trim().max(32).nullable(),
+        arrivesNextDay: z.boolean().optional(),
         baggage: z.string().trim().max(160).nullable(),
       })
       .nullable(),
     seatsAvailable: z.number().int().nonnegative().max(2000),
     makkahHotel: AlRamlahVendorSyncHotelV2Schema,
     madinahHotel: AlRamlahVendorSyncHotelV2Schema.nullable(),
+    stays: z.array(AlRamlahVendorSyncStayV2Schema).max(20).optional(),
     includesVisa: z.boolean(),
     includesTransport: z.boolean(),
     includesZiyarat: z.boolean(),
+    giftedInclusions: z
+      .array(z.string().trim().min(1).max(160))
+      .max(20)
+      .optional(),
     trueNetPkr: z.object({
       sharing: PositiveNetOrNullSchema,
       quint: PositiveNetOrNullSchema,
@@ -334,7 +371,7 @@ export const AlRamlahVendorSyncTicketV2Schema = z
     destinationCode: z.string().trim().min(2).max(8),
     sector: z.string().trim().min(3).max(64),
     airlineName: z.string().trim().min(1).max(120),
-    airlineIataCode: z.string().trim().max(3).nullable(),
+    airlineIataCode: NullableAirlineCodeSchema,
     outboundFlightNumber: z.string().trim().min(1).max(32),
     outboundDate: IsoCalendarDateSchema,
     outboundTime: z.string().trim().max(16).nullable(),
@@ -367,20 +404,44 @@ export const AlRamlahVendorSyncTicketV2Schema = z
     }
   });
 
+export const AlRamlahVendorSyncPortalMetaV2Schema = z.object({
+  portalMarkupStrippedPkr: z.number().finite().optional(),
+  portalMarkupDetectedPkr: z.number().finite().optional(),
+  commissionAppliedPkr: z.number().finite().min(0).max(500_000).optional(),
+  upskyCommissionAppliedPkr: z.number().finite().optional(),
+  priceBasis: z
+    .enum(["b2b_net", "commission_gross", "public_retail"])
+    .optional(),
+});
+
+export const AlRamlahVendorSyncReconciliationV2Schema = z.object({
+  activePackageRefs: z
+    .array(z.string().trim().min(1).max(160))
+    .max(10_000)
+    .optional(),
+  activeTicketRefs: z
+    .array(z.string().trim().min(1).max(160))
+    .max(20_000)
+    .optional(),
+  scopeComplete: z.boolean().optional(),
+  reconcileWithFlight: z.boolean().optional(),
+  reconcileLandOnly: z.boolean().optional(),
+  reconcileTickets: z.boolean().optional(),
+});
+
+export type AlRamlahVendorSyncReconciliationV2 = z.infer<
+  typeof AlRamlahVendorSyncReconciliationV2Schema
+>;
+
 export const AlRamlahVendorSyncPayloadV2Schema = z.object({
   schemaVersion: z.literal("al-ramlah-vendor-sync/v2"),
   vendor: z.enum(["upsky", "saer", "tfctours", "jinnah"]),
   exportedAtIso: z.string().min(1),
-  portalMeta: z
-    .object({
-      portalMarkupStrippedPkr: z.number().nonnegative().optional(),
-      commissionAppliedPkr: z.number().nonnegative().optional(),
-      upskyCommissionAppliedPkr: z.number().nonnegative().optional(),
-    })
-    .optional(),
+  portalMeta: AlRamlahVendorSyncPortalMetaV2Schema.optional(),
   packages: z.array(AlRamlahVendorSyncPackageV2Schema),
   tickets: z.array(AlRamlahVendorSyncTicketV2Schema),
   calculatorCatalog: AlRamlahVendorSyncCalculatorCatalogV2Schema.optional(),
+  reconciliation: AlRamlahVendorSyncReconciliationV2Schema.optional(),
 });
 
 export interface AlRamlahVendorSyncPayloadV2 {
@@ -389,8 +450,10 @@ export interface AlRamlahVendorSyncPayloadV2 {
   exportedAtIso: string;
   portalMeta?: {
     portalMarkupStrippedPkr?: number;
+    portalMarkupDetectedPkr?: number;
     commissionAppliedPkr?: number;
     upskyCommissionAppliedPkr?: number;
+    priceBasis?: "b2b_net" | "commission_gross" | "public_retail";
   };
   packages: Array<{
     vendorExternalRef: string;
@@ -412,6 +475,7 @@ export interface AlRamlahVendorSyncPayloadV2 {
       departureDate: string;
       departureTime: string | null;
       arrivalTime: string | null;
+      arrivesNextDay?: boolean;
       baggage: string | null;
       mealIncluded: boolean | null;
       isDirect: boolean;
@@ -421,6 +485,7 @@ export interface AlRamlahVendorSyncPayloadV2 {
       departureDate: string;
       departureTime: string | null;
       arrivalTime: string | null;
+      arrivesNextDay?: boolean;
       baggage: string | null;
     } | null;
     seatsAvailable: number;
@@ -431,6 +496,10 @@ export interface AlRamlahVendorSyncPayloadV2 {
       isShuttle: boolean;
       orSimilar?: boolean;
       road: string | null;
+      googleMapsUrl?: string | null;
+      latitude?: number | null;
+      longitude?: number | null;
+      vendorHotelRef?: string;
     };
     madinahHotel: {
       name: string;
@@ -439,10 +508,16 @@ export interface AlRamlahVendorSyncPayloadV2 {
       isShuttle: boolean;
       orSimilar?: boolean;
       road: string | null;
+      googleMapsUrl?: string | null;
+      latitude?: number | null;
+      longitude?: number | null;
+      vendorHotelRef?: string;
     } | null;
+    stays?: AlRamlahVendorSyncStayV2[];
     includesVisa: boolean;
     includesTransport: boolean;
     includesZiyarat: boolean;
+    giftedInclusions?: string[];
     trueNetPkr: {
       sharing: number | null;
       quint: number | null;
@@ -480,6 +555,7 @@ export interface AlRamlahVendorSyncPayloadV2 {
     };
   }>;
   calculatorCatalog?: AlRamlahVendorSyncCalculatorCatalogV2;
+  reconciliation?: AlRamlahVendorSyncReconciliationV2;
 }
 
 export type TicketSyncInput = GroupTicketRow & {
@@ -491,6 +567,10 @@ export interface BuildAlRamlahVendorSyncV2Input {
   sourcePackages?: ReadonlyArray<UmrahPackageCard>;
   tickets?: ReadonlyArray<TicketSyncInput>;
   upskyCommissionAppliedPkr?: number;
+  infantBaseNetPkr?: number | null;
+  priceBasis?: "b2b_net" | "commission_gross" | "public_retail";
+  reconciliation?: AlRamlahVendorSyncReconciliationV2;
+  todayPkt?: string;
   exportedAtIso?: string;
   groupByFlightMatrix?: boolean;
   includeCalculatorCatalog?: boolean;
@@ -761,7 +841,7 @@ function buildCalculatorCatalogHotels(input: {
     const existing = byRef.get(vendorHotelRef);
     const candidate = {
       vendorHotelRef,
-      name: cleaned.cleanName.slice(0, 200),
+      name: cleaned.cleanName.slice(0, MAX_VENDOR_SYNC_HOTEL_NAME_LENGTH).trim(),
       city,
       stars: existing ? (existing.stars ?? stars) : stars,
       distanceMeters: existing
@@ -787,42 +867,68 @@ function buildCalculatorCatalogHotels(input: {
   if (input.sourcePackages) {
     for (const card of input.sourcePackages) {
       for (const opt of card.hotelOptions) {
-        upsert(
-          opt.makkahHotel,
-          "makkah",
-          opt.makkahDistanceM,
-          opt.makkahShuttle,
-          opt.makkahStars,
-          opt.makkahOrSimilar,
-        );
-        if (!opt.isMakkahOnly) {
+        if (opt.stays && opt.stays.length > 0) {
+          for (const stay of opt.stays) {
+            upsert(
+              stay.hotelName,
+              stay.city,
+              stay.distanceMeters,
+              stay.isShuttle,
+              stay.stars,
+              stay.orSimilar,
+            );
+          }
+        } else {
           upsert(
-            opt.madinahHotel,
-            "madinah",
-            opt.madinahDistanceM,
-            opt.madinahShuttle,
-            opt.madinahStars,
-            opt.madinahOrSimilar,
+            opt.makkahHotel,
+            "makkah",
+            opt.makkahDistanceM,
+            opt.makkahShuttle,
+            opt.makkahStars,
+            opt.makkahOrSimilar,
           );
+          if (!opt.isMakkahOnly) {
+            upsert(
+              opt.madinahHotel,
+              "madinah",
+              opt.madinahDistanceM,
+              opt.madinahShuttle,
+              opt.madinahStars,
+              opt.madinahOrSimilar,
+            );
+          }
         }
       }
     }
   }
 
   for (const opt of input.rankedPackages) {
-    upsert(
-      opt.makkahHotel,
-      "makkah",
-      opt.makkahDistanceM,
-      opt.makkahShuttle,
-    );
-    if (!opt.isMakkahOnly) {
+    if (opt.stays && opt.stays.length > 0) {
+      for (const stay of opt.stays) {
+        upsert(
+          stay.hotelName,
+          stay.city,
+          stay.distanceMeters,
+          stay.isShuttle,
+          stay.stars,
+          stay.orSimilar,
+        );
+      }
+    } else {
       upsert(
-        opt.madinahHotel,
-        "madinah",
-        opt.madinahDistanceM,
-        opt.madinahShuttle,
+        opt.makkahHotel,
+        "makkah",
+        opt.makkahDistanceM,
+        opt.makkahShuttle,
       );
+      if (!opt.isMakkahOnly) {
+        upsert(
+          opt.madinahHotel,
+          "madinah",
+          opt.madinahDistanceM,
+          opt.madinahShuttle,
+        );
+      }
     }
   }
 
@@ -841,7 +947,7 @@ function buildCalculatorCatalogHotels(input: {
       const merged = {
         ...h,
         vendorHotelRef: normalizedRef,
-        name: safeName.slice(0, 200),
+        name: safeName.slice(0, MAX_VENDOR_SYNC_HOTEL_NAME_LENGTH).trim(),
         stars: existing?.stars ?? h.stars ?? extractHotelStars(h.name),
         distanceMeters:
           existing?.distanceMeters ?? clampDistanceMeters(h.distanceMeters),
@@ -896,6 +1002,7 @@ export function buildAlRamlahVendorSyncV2(
 ): AlRamlahVendorSyncPayloadV2 {
   const packagesInput = input.packages ?? [];
   const ticketsInput = input.tickets ?? [];
+  const todayPkt = input.todayPkt ?? getTodayPktIsoDate();
 
   const sourceHotelMetaByOptionKey = new Map<
     string,
@@ -904,6 +1011,7 @@ export function buildAlRamlahVendorSyncV2(
       makkahOrSimilar?: boolean;
       madinahStars?: number | null;
       madinahOrSimilar?: boolean;
+      stays?: HotelStaySegment[];
     }
   >();
   if (input.sourcePackages) {
@@ -914,13 +1022,13 @@ export function buildAlRamlahVendorSyncV2(
           makkahOrSimilar: opt.makkahOrSimilar,
           madinahStars: opt.madinahStars,
           madinahOrSimilar: opt.madinahOrSimilar,
+          stays: opt.stays,
         });
       }
     }
   }
 
   let maxObservedCommission = 0;
-  let hasCommissionPackage = false;
   const completenessByRef = new Map<string, boolean>();
   const mappedPackages: AlRamlahVendorSyncPayloadV2["packages"] = [];
 
@@ -938,7 +1046,6 @@ export function buildAlRamlahVendorSyncV2(
         : "with_flight";
 
     if (opt.tab === "commission") {
-      hasCommissionPackage = true;
       for (const t of ["sharing", "quint", "quad", "triple", "double"] as const) {
         const ded = opt.allRoomPricing[t].commissionDeductedPkr;
         if (ded > maxObservedCommission) maxObservedCommission = ded;
@@ -1027,10 +1134,14 @@ export function buildAlRamlahVendorSyncV2(
 
     const makkahName = (
       makkahMissing ? "Makkah Hotel TBA" : makkahClean.cleanName
-    ).slice(0, 200);
+    )
+      .slice(0, MAX_VENDOR_SYNC_HOTEL_NAME_LENGTH)
+      .trim();
     const madinahName = madinahMissing
       ? null
-      : madinahClean.cleanName.slice(0, 200);
+      : madinahClean.cleanName
+          .slice(0, MAX_VENDOR_SYNC_HOTEL_NAME_LENGTH)
+          .trim() || null;
 
     const makkahStars =
       srcMeta?.makkahStars ?? extractHotelStars(opt.makkahHotel);
@@ -1046,10 +1157,38 @@ export function buildAlRamlahVendorSyncV2(
 
     const vendorExternalRef = `upsky:${opt.optionKey}`.slice(0, 160);
     const flightGroupKey = `upsky:pkg:${opt.packageId}`.slice(0, 160);
-    const includesTransport = Boolean(
-      opt.transportRoute &&
-        !/^(?:no|none|without|nil|false|0)$/i.test(opt.transportRoute.trim()),
-    );
+    const trimmedTransport = opt.transportRoute?.trim() ?? "";
+    const includesTransport =
+      trimmedTransport.length > 0
+        ? !TRANSPORT_NEGATION_RE.test(trimmedTransport)
+        : opt.includesTransport !== undefined
+          ? opt.includesTransport
+          : packageMode === "with_flight";
+    const resolvedInfantNetPkr =
+      packageMode === "land_only"
+        ? null
+        : input.infantBaseNetPkr === null
+          ? null
+          : input.infantBaseNetPkr !== undefined
+            ? toPositiveNetOrNull(input.infantBaseNetPkr)
+            : DEFAULT_UPSKY_INFANT_NET_PKR;
+    const rawStays =
+      opt.stays && opt.stays.length > 0 ? opt.stays : srcMeta?.stays;
+    const mappedStays: AlRamlahVendorSyncStayV2[] | undefined =
+      rawStays && rawStays.length > 0
+        ? rawStays.slice(0, 20).map((s, idx) => ({
+            leg: s.leg > 0 ? s.leg : idx + 1,
+            city: s.city,
+            hotelName: s.hotelName
+              .slice(0, MAX_VENDOR_SYNC_HOTEL_NAME_LENGTH)
+              .trim(),
+            stars: s.stars,
+            distanceMeters: clampDistanceMeters(s.distanceMeters),
+            isShuttle: s.isShuttle,
+            ...(s.orSimilar ? { orSimilar: true } : {}),
+            nights: Math.min(90, Math.max(0, Math.round(s.nights ?? 0))),
+          }))
+        : undefined;
 
     const candidatePkg = {
       vendorExternalRef,
@@ -1097,6 +1236,7 @@ export function buildAlRamlahVendorSyncV2(
             road: extractHotelRoad(opt.madinahHotel),
           }
         : null,
+      ...(mappedStays ? { stays: mappedStays } : {}),
       includesVisa: true,
       includesTransport,
       includesZiyarat: /\bziyarat\b/i.test(
@@ -1129,7 +1269,7 @@ export function buildAlRamlahVendorSyncV2(
           input.upskyCommissionAppliedPkr,
         ),
         childWithoutBed: null,
-        infant: null,
+        infant: resolvedInfantNetPkr,
       },
     };
 
@@ -1195,6 +1335,7 @@ export function buildAlRamlahVendorSyncV2(
           madinahNights: item.madinahNights,
           makkahHotel: item.makkahHotel,
           madinahHotel: item.madinahHotel,
+          ...(item.stays && item.stays.length > 0 ? { stays: item.stays } : {}),
           trueNetPkr: item.trueNetPkr,
         };
         const parsedOpt =
@@ -1230,6 +1371,14 @@ export function buildAlRamlahVendorSyncV2(
       logger.warn("Skipping UpSky v2 ticket with invalid outboundDate", {
         groupId: ticket.groupId,
         outboundDate: ticket.outboundDate,
+      });
+      continue;
+    }
+    if (ticket.outboundDate < todayPkt) {
+      logger.warn("Skipping expired UpSky v2 ticket with outboundDate < todayPKT", {
+        groupId: ticket.groupId,
+        outboundDate: ticket.outboundDate,
+        todayPkt,
       });
       continue;
     }
@@ -1332,10 +1481,23 @@ export function buildAlRamlahVendorSyncV2(
         ? maxObservedCommission
         : undefined;
 
-  const emitCommissionMeta =
-    hasCommissionPackage &&
-    packages.some((p) => p.upstreamSource === "commission") &&
-    effectiveCommissionMeta !== undefined;
+  const allCommission =
+    packages.length > 0 &&
+    packages.every((p) => p.upstreamSource === "commission");
+  const allNonCommission =
+    packages.length > 0 &&
+    packages.every((p) => p.upstreamSource === "non_commission");
+  const inferredPriceBasis: "b2b_net" | "commission_gross" | "public_retail" | undefined =
+    input.priceBasis ??
+    (allCommission
+      ? "commission_gross"
+      : allNonCommission && effectiveCommissionMeta !== undefined
+        ? "b2b_net"
+        : undefined);
+
+  const emitPortalMeta =
+    packages.length > 0 &&
+    (effectiveCommissionMeta !== undefined || inferredPriceBasis !== undefined);
 
   const calculatorCatalog = input.includeCalculatorCatalog
     ? {
@@ -1351,17 +1513,25 @@ export function buildAlRamlahVendorSyncV2(
     schemaVersion: "al-ramlah-vendor-sync/v2",
     vendor: "upsky",
     exportedAtIso: input.exportedAtIso ?? new Date().toISOString(),
-    ...(emitCommissionMeta
+    ...(emitPortalMeta
       ? {
           portalMeta: {
-            commissionAppliedPkr: effectiveCommissionMeta,
-            upskyCommissionAppliedPkr: effectiveCommissionMeta,
+            ...(effectiveCommissionMeta !== undefined
+              ? {
+                  commissionAppliedPkr: effectiveCommissionMeta,
+                  upskyCommissionAppliedPkr: effectiveCommissionMeta,
+                }
+              : {}),
+            ...(inferredPriceBasis !== undefined
+              ? { priceBasis: inferredPriceBasis }
+              : {}),
           },
         }
       : {}),
     packages,
     tickets,
     ...(calculatorCatalog ? { calculatorCatalog } : {}),
+    ...(input.reconciliation ? { reconciliation: input.reconciliation } : {}),
   };
 
   return AlRamlahVendorSyncPayloadV2Schema.parse(candidate);

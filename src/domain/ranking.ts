@@ -26,6 +26,7 @@ import {
 } from "./pricing.js";
 import type {
   FlightLeg,
+  HotelStaySegment,
   UmrahHotelOption,
   UmrahPackageCard,
 } from "../site/packages.js";
@@ -338,6 +339,7 @@ export interface RankedPackageOption {
   seatsAvailable: number;
   lowSeatWarning: boolean;
   transportRoute: string | null;
+  includesTransport?: boolean;
   outboundLeg: FlightLeg | null;
   returnLeg: FlightLeg | null;
   makkahHotel: string;
@@ -351,6 +353,7 @@ export interface RankedPackageOption {
   totalHotelNights: number | null;
   isMakkahOnly: boolean;
   isCompleteDualHaramStay: boolean;
+  stays?: HotelStaySegment[];
   dataWarnings: string[];
   totalHaramDistanceM: number | null;
   distanceBand: DistanceBand;
@@ -813,6 +816,9 @@ export function searchAndRankPackageOptions(
           seatsAvailable: card.seatsAvailable,
           lowSeatWarning: card.seatsAvailable <= seatsRequired + 2,
           transportRoute: card.transportRoute,
+          ...(card.includesTransport !== undefined
+            ? { includesTransport: card.includesTransport }
+            : {}),
           outboundLeg: card.outboundLeg,
           returnLeg: card.returnLeg,
           makkahHotel: opt.makkahHotel,
@@ -826,6 +832,7 @@ export function searchAndRankPackageOptions(
           totalHotelNights: opt.totalHotelNights,
           isMakkahOnly: opt.isMakkahOnly,
           isCompleteDualHaramStay: opt.isCompleteDualHaramStay,
+          ...(opt.stays && opt.stays.length > 0 ? { stays: opt.stays } : {}),
           dataWarnings: opt.dataWarnings,
           totalHaramDistanceM: normalizeDistanceSum(opt),
           distanceBand: band,

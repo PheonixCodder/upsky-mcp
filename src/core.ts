@@ -87,6 +87,16 @@ const packageDetailsObject = z.object({
     .min(1)
     .describe("Numeric package ID (e.g. '683') or UPV code (e.g. 'UPV683')."),
   commissionPerPersonPkr: z.number().min(0).default(0),
+  infantBaseNetPkr: z
+    .number()
+    .finite()
+    .min(0)
+    .max(5_000_000)
+    .nullable()
+    .optional()
+    .describe(
+      "Optional override for UpSky with_flight Umrah infant base net in PKR (defaults to 72,000; pass null or 0 to emit infant: null).",
+    ),
   markup: MarkupSchema.default({ type: "none", value: 0 }),
   pax: FamilyPaxSchema.default({
     adults: 1,
@@ -117,6 +127,16 @@ const formatQuoteObject = z.object({
       "Optional split-room group allocation (e.g. [{ tier: 'triple', beds: 3 }, { tier: 'double', beds: 2 }]).",
     ),
   commissionPerPersonPkr: z.number().min(0).default(0),
+  infantBaseNetPkr: z
+    .number()
+    .finite()
+    .min(0)
+    .max(5_000_000)
+    .nullable()
+    .optional()
+    .describe(
+      "Optional override for UpSky with_flight Umrah infant base net in PKR (defaults to 72,000; pass null or 0 to emit infant: null).",
+    ),
   markup: MarkupSchema.default({ type: "none", value: 0 }),
   pax: FamilyPaxSchema.default({
     adults: 1,
@@ -135,7 +155,6 @@ const TICKET_SYNC_TABS = [
   "uae",
   "oman",
   "bahrain",
-  "bahrain_one_way",
   "uk",
 ] as const;
 
@@ -159,7 +178,7 @@ function mapSyncTabToTicketCategory(tab: TicketSyncTab): TicketCategory {
   if (tab === "ksa") return "ksa_one_way";
   if (tab === "uae") return "uae_one_way";
   if (tab === "oman") return "oman_one_way";
-  if (tab === "bahrain" || tab === "bahrain_one_way") return "all";
+  if (tab === "bahrain") return "all";
   if (tab === "uk") return "uk_one_way";
   return tab;
 }
@@ -254,6 +273,16 @@ const exportAlramlahObject = z.object({
       "When true (with includeCalculatorCatalog), also scrapes makkah-hotels-rates.php and madina-hotels-rates.php.",
     ),
   commissionPerPersonPkr: z.number().min(0).default(0),
+  infantBaseNetPkr: z
+    .number()
+    .finite()
+    .min(0)
+    .max(5_000_000)
+    .nullable()
+    .optional()
+    .describe(
+      "Optional override for UpSky with_flight Umrah infant base net in PKR (defaults to 72,000; pass null or 0 to emit infant: null).",
+    ),
   markup: MarkupSchema.default({ type: "none", value: 0 }),
   limit: z
     .number()
@@ -878,7 +907,7 @@ export class LocalCore implements Core {
       const baseRows: TicketSyncInput[] = rawFetchedTickets
         .filter((row) => row.currency === "PKR" && row.adultFarePkr > 0)
         .filter((row) =>
-          effectiveTab === "bahrain" || effectiveTab === "bahrain_one_way"
+          effectiveTab === "bahrain"
             ? /\bbahrain\b|\bbah\b/i.test(
                 `${row.groupCategoryLabel} ${row.sector} ${row.routeLabel}`,
               )
@@ -971,6 +1000,9 @@ export class LocalCore implements Core {
       sourcePackages: sourcePackageCards,
       tickets: selectedTickets,
       upskyCommissionAppliedPkr: parsed.commissionPerPersonPkr,
+      ...(parsed.infantBaseNetPkr !== undefined
+        ? { infantBaseNetPkr: parsed.infantBaseNetPkr }
+        : {}),
       groupByFlightMatrix: parsed.groupByFlightMatrix,
       includeCalculatorCatalog: shouldIncludeCalculatorCatalog,
       extraCatalogHotels,

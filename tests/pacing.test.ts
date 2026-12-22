@@ -344,51 +344,57 @@ describe("UpSky Anti-Burst Pacing, 60-Minute Circuit Breaker & Single-Page Ticke
   });
 
   it("defaults exportAlramlah({ includeTickets: true }) to 1 single groups=all page load, sweeps 6 tabs only when sweepAllTicketCategories=true, and surfaces cooldown in status", async () => {
-    const mock = createMockUpskyPage({
-      initialUrl: "https://upsky.pk/index.php",
-      signedIn: true,
-    });
-    mockChromeState.page = mock.page;
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-01T12:00:00.000Z"));
+    try {
+      const mock = createMockUpskyPage({
+        initialUrl: "https://upsky.pk/index.php",
+        signedIn: true,
+      });
+      mockChromeState.page = mock.page;
 
-    const core = new LocalCore();
+      const core = new LocalCore();
 
-    // 1. Default exportAlramlah with includeTickets=true makes 1 single page load to groups=all
-    const singleLoadPayload = await core.exportAlramlah({
-      includePackages: false,
-      includeTickets: true,
-      refresh: true,
-    });
-    expect(mock.visitedUrls).toEqual([SELECTORS.urls.ticketCategories.all]);
-    expect(singleLoadPayload.tickets.length).toBeGreaterThan(0);
+      // 1. Default exportAlramlah with includeTickets=true makes 1 single page load to groups=all
+      const singleLoadPayload = await core.exportAlramlah({
+        includePackages: false,
+        includeTickets: true,
+        refresh: true,
+      });
+      expect(mock.visitedUrls).toEqual([SELECTORS.urls.ticketCategories.all]);
+      expect(singleLoadPayload.tickets.length).toBeGreaterThan(0);
 
-    // 2. Opt-in sweepAllTicketCategories=true sweeps all 6 category tabs sequentially
-    mock.visitedUrls.length = 0;
-    const sweepPayload = await core.exportAlramlah({
-      includePackages: false,
-      includeTickets: true,
-      sweepAllTicketCategories: true,
-      refresh: true,
-    });
-    expect(mock.visitedUrls).toEqual([
-      SELECTORS.urls.ticketCategories.umrah,
-      SELECTORS.urls.ticketCategories.ksa_one_way,
-      SELECTORS.urls.ticketCategories.uae_one_way,
-      SELECTORS.urls.ticketCategories.oman_one_way,
-      SELECTORS.urls.ticketCategories.uk_one_way,
-      SELECTORS.urls.ticketCategories.all,
-    ]);
-    expect(sweepPayload.tickets.length).toBeGreaterThan(0);
+      // 2. Opt-in sweepAllTicketCategories=true sweeps all 6 category tabs sequentially
+      mock.visitedUrls.length = 0;
+      const sweepPayload = await core.exportAlramlah({
+        includePackages: false,
+        includeTickets: true,
+        sweepAllTicketCategories: true,
+        refresh: true,
+      });
+      expect(mock.visitedUrls).toEqual([
+        SELECTORS.urls.ticketCategories.umrah,
+        SELECTORS.urls.ticketCategories.ksa_one_way,
+        SELECTORS.urls.ticketCategories.uae_one_way,
+        SELECTORS.urls.ticketCategories.oman_one_way,
+        SELECTORS.urls.ticketCategories.uk_one_way,
+        SELECTORS.urls.ticketCategories.all,
+      ]);
+      expect(sweepPayload.tickets.length).toBeGreaterThan(0);
 
-    // 3. StatusResult surfaces persisted cooldown without touching Chrome
-    mockChromeState.getUpskyPageCalls = 0;
-    tripUpskyCircuitBreaker({
-      status: 503,
-      reason: "Service temporarily unavailable",
-    });
-    const statusWhileOpen = await core.status({ detailed: true });
-    expect(statusWhileOpen.signedIn).toBe(false);
-    expect(statusWhileOpen.cooldown?.active).toBe(true);
-    expect(statusWhileOpen.cooldown?.status).toBe(503);
-    expect(mockChromeState.getUpskyPageCalls).toBe(0);
+      // 3. StatusResult surfaces persisted cooldown without touching Chrome
+      mockChromeState.getUpskyPageCalls = 0;
+      tripUpskyCircuitBreaker({
+        status: 503,
+        reason: "Service temporarily unavailable",
+      });
+      const statusWhileOpen = await core.status({ detailed: true });
+      expect(statusWhileOpen.signedIn).toBe(false);
+      expect(statusWhileOpen.cooldown?.active).toBe(true);
+      expect(statusWhileOpen.cooldown?.status).toBe(503);
+      expect(mockChromeState.getUpskyPageCalls).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

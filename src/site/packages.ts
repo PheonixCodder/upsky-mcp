@@ -11,6 +11,7 @@ import {
   isDirectFlightText,
   parseDepartureClockMinutes,
   parseFlexibleBaggageKg,
+  resolveAirlineMetadata,
 } from "../domain/aliases.js";
 import {
   cleanCatalogHotelName,
@@ -48,6 +49,22 @@ export const FlightLegSchema = z.object({
 
 export type FlightLeg = z.infer<typeof FlightLegSchema>;
 
+export const TRANSPORT_NEGATION_RE =
+  /^(?:no|none|n\/a|nil|false|0|without(?:\s+transport)?|not\s*included)$/i;
+
+export const HotelStaySegmentSchema = z.object({
+  leg: z.number().int().positive(),
+  city: z.enum(["makkah", "madinah"]),
+  hotelName: z.string().trim().min(1).max(160),
+  stars: z.number().int().min(1).max(5).nullable(),
+  distanceMeters: z.number().int().min(0).max(50_000).nullable(),
+  isShuttle: z.boolean(),
+  orSimilar: z.boolean().optional(),
+  nights: z.number().int().nonnegative().max(90).nullable(),
+});
+
+export type HotelStaySegment = z.infer<typeof HotelStaySegmentSchema>;
+
 export const UmrahHotelOptionSchema = z.object({
   hotelOptionId: z.string(),
   entryNo: z.string().nullable(),
@@ -67,6 +84,7 @@ export const UmrahHotelOptionSchema = z.object({
   totalHotelNights: z.number().int().nonnegative().nullable(),
   isMakkahOnly: z.boolean(),
   isCompleteDualHaramStay: z.boolean(),
+  stays: z.array(HotelStaySegmentSchema).optional(),
   dataWarnings: z.array(z.string()),
   basePricesPkr: z.object({
     sharing: z.number().nonnegative().nullable(),
@@ -94,6 +112,7 @@ export const UmrahPackageCardSchema = z.object({
   seatsAvailable: z.number().int().nonnegative(),
   cardMinDistanceM: z.number().int().nonnegative().nullable(),
   transportRoute: z.string().nullable(),
+  includesTransport: z.boolean().optional(),
   outboundLeg: FlightLegSchema.nullable(),
   returnLeg: FlightLegSchema.nullable(),
   hotelOptions: z.array(UmrahHotelOptionSchema),
@@ -249,7 +268,10 @@ function extractInlineStars(raw: string): number | null {
   return m ? Number.parseInt(m[1]!, 10) : null;
 }
 
-function parseHotelCell(cellHtml: string): {
+function parseHotelCell(
+  cellHtml: string,
+  city: "makkah" | "madinah",
+): {
   name: string;
   stars: number | null;
   orSimilar: boolean;
@@ -257,24 +279,204 @@ function parseHotelCell(cellHtml: string): {
   nights: number | null;
   shuttle: boolean;
   isMissing: boolean;
+  stays: Array<Omit<HotelStaySegment, "leg">>;
 } {
-  const rawName = firstInnerTextByClass(cellHtml, "div", "api-hotel-name");
-  const meta = firstInnerTextByClass(cellHtml, "div", "api-hotel-meta");
-  const cleaned = cleanCatalogHotelName(rawName);
-  const stars = extractInlineStars(`${rawName} ${meta}`);
-  const distanceM = extractDistanceMetersFromText(`${meta} ${rawName}`);
-  const nightsMatch = meta.match(/(\d+)\s*Nights?/i);
-  const nights = nightsMatch ? Number.parseInt(nightsMatch[1]!, 10) : null;
-  const shuttle = /\bshuttle\b/i.test(rawName) || /\bshuttle\b/i.test(meta);
-  const isMissing = cleaned.isBlank || isBlankHotelName(cleaned.cleanName);
+  const nameBlocks = extractElementsByClass(cellHtml, "div", "api-hotel-name")
+    .map((b) => stripTags(b.innerHtml))
+    .filter((t) => t.length > 0);
+  const metaBlocks = extractElementsByClass(cellHtml, "div", "api-hotel-meta")
+    .map((b) => stripTags(b.innerHtml))
+    .filter((t) => t.length > 0);
+
+  if (nameBlocks.length === 0) {
+    return {
+      name: "",
+      stars: null,
+      orSimilar: false,
+      distanceM: null,
+      nights: null,
+      shuttle: false,
+      isMissing: true,
+      stays: [],
+    };
+  }
+
+  const stays: Array<Omit<HotelStaySegment, "leg">> = [];
+
+  if (nameBlocks.length > 1) {
+    const firstMeta = metaBlocks[0] ?? "";
+    const firstMetaParts = firstMeta.split(/\s*\+\s*/);
+    const allNightsFromFirstMeta = Array.from(
+      firstMeta.matchAll(/(\d+)\s*Nights?/gi),
+    ).map((m) => Number.parseInt(m[1]!, 10));
+
+    for (let i = 0; i < nameBlocks.length; i++) {
+      const rawName = nameBlocks[i]!;
+      const segMeta =
+        metaBlocks.length === nameBlocks.length
+          ? (metaBlocks[i] ?? "")
+          : (metaBlocks[i] ??
+            (firstMetaParts.length === nameBlocks.length
+              ? firstMetaParts[i]!
+              : firstMeta));
+      const segNightsMatch = segMeta.match(/(\d+)\s*Nights?/i);
+      const nights =
+        metaBlocks.length === nameBlocks.length
+          ? segNightsMatch
+            ? Number.parseInt(segNightsMatch[1]!, 10)
+            : null
+          : (allNightsFromFirstMeta[i] ?? null);
+
+      const cleaned = cleanCatalogHotelName(rawName);
+      if (cleaned.isBlank || isBlankHotelName(cleaned.cleanName)) continue;
+      const stars = extractInlineStars(`${rawName} ${segMeta}`);
+      const distanceMeters = extractDistanceMetersFromText(
+        metaBlocks.length === nameBlocks.length ||
+          firstMetaParts.length === nameBlocks.length
+          ? `${segMeta} ${rawName}`
+          : `${rawName} ${segMeta}`,
+      );
+      const isShuttle =
+        /\bshuttle\b/i.test(rawName) || /\bshuttle\b/i.test(segMeta);
+
+      stays.push({
+        city,
+        hotelName: cleaned.cleanName.slice(0, 160).trim(),
+        stars,
+        distanceMeters,
+        isShuttle,
+        ...(cleaned.orSimilar ? { orSimilar: true } : {}),
+        nights,
+      });
+    }
+  } else {
+    const rawName = nameBlocks[0]!;
+    const combinedMeta = metaBlocks.join(" • ");
+    const allNights = Array.from(
+      combinedMeta.matchAll(/(\d+)\s*Nights?/gi),
+    ).map((m) => Number.parseInt(m[1]!, 10));
+
+    const splitCandidates = rawName
+      .split(/\s*\+\s*|\s+[x×]\s+/i)
+      .map((p) => p.trim())
+      .filter((p) => p.length > 0);
+    const cleanedCandidates = splitCandidates
+      .map((rawPart) => ({
+        rawPart,
+        cleaned: cleanCatalogHotelName(rawPart),
+      }))
+      .filter(
+        (entry) =>
+          !entry.cleaned.isBlank && !isBlankHotelName(entry.cleaned.cleanName),
+      );
+    const distinctCandidateNames = new Set(
+      cleanedCandidates.map((entry) => entry.cleaned.cleanName.toLowerCase()),
+    );
+
+    if (cleanedCandidates.length >= 2 && distinctCandidateNames.size >= 2) {
+      const metaParts = combinedMeta.split(/\s*\+\s*/);
+      for (let i = 0; i < cleanedCandidates.length; i++) {
+        const { rawPart, cleaned } = cleanedCandidates[i]!;
+        const segMeta =
+          metaParts.length === cleanedCandidates.length
+            ? metaParts[i]!
+            : combinedMeta;
+        const stars = extractInlineStars(`${rawPart} ${segMeta}`);
+        const distanceMeters = extractDistanceMetersFromText(
+          metaParts.length === cleanedCandidates.length
+            ? `${segMeta} ${rawPart}`
+            : rawPart,
+        );
+        const isShuttle =
+          /\bshuttle\b/i.test(rawPart) || /\bshuttle\b/i.test(segMeta);
+        const nights = allNights[i] ?? null;
+
+        stays.push({
+          city,
+          hotelName: cleaned.cleanName.slice(0, 160).trim(),
+          stars,
+          distanceMeters:
+            distanceMeters ?? extractDistanceMetersFromText(combinedMeta),
+          isShuttle,
+          ...(cleaned.orSimilar ? { orSimilar: true } : {}),
+          nights,
+        });
+      }
+    } else {
+      const cleaned = cleanCatalogHotelName(rawName);
+      if (!cleaned.isBlank && !isBlankHotelName(cleaned.cleanName)) {
+        const stars = extractInlineStars(`${rawName} ${combinedMeta}`);
+        const distanceMeters = extractDistanceMetersFromText(
+          `${combinedMeta} ${rawName}`,
+        );
+        const nights =
+          allNights.length > 0
+            ? allNights.reduce((sum, n) => sum + n, 0)
+            : null;
+        const isShuttle =
+          /\bshuttle\b/i.test(rawName) || /\bshuttle\b/i.test(combinedMeta);
+
+        stays.push({
+          city,
+          hotelName: cleaned.cleanName.slice(0, 160).trim(),
+          stars,
+          distanceMeters,
+          isShuttle,
+          ...(cleaned.orSimilar ? { orSimilar: true } : {}),
+          nights,
+        });
+      }
+    }
+  }
+
+  if (stays.length === 0) {
+    return {
+      name: "",
+      stars: null,
+      orSimilar: false,
+      distanceM: null,
+      nights: null,
+      shuttle: false,
+      isMissing: true,
+      stays: [],
+    };
+  }
+
+  const distinctNames: string[] = [];
+  const seenNames = new Set<string>();
+  for (const s of stays) {
+    const key = s.hotelName.toLowerCase();
+    if (!seenNames.has(key)) {
+      seenNames.add(key);
+      distinctNames.push(s.hotelName);
+    }
+  }
+  const name = distinctNames.join(" + ").slice(0, 160).trim();
+  const knownNights = stays
+    .map((s) => s.nights)
+    .filter((n): n is number => n !== null);
+  const nights =
+    knownNights.length > 0
+      ? knownNights.reduce((sum, n) => sum + n, 0)
+      : null;
+  const stars = stays.map((s) => s.stars).find((s) => s !== null) ?? null;
+  const knownDistances = stays
+    .map((s) => s.distanceMeters)
+    .filter((d): d is number => d !== null);
+  const distanceM =
+    knownDistances.length > 0 ? Math.max(...knownDistances) : null;
+  const shuttle = stays.some((s) => s.isShuttle);
+  const orSimilar = stays.some((s) => Boolean(s.orSimilar));
+
   return {
-    name: isMissing ? "" : cleaned.cleanName,
+    name,
     stars,
-    orSimilar: cleaned.orSimilar,
+    orSimilar,
     distanceM,
     nights,
     shuttle,
-    isMissing,
+    isMissing: false,
+    stays,
   };
 }
 
@@ -302,7 +504,7 @@ export function parsePackagesHtml(html: string): UmrahPackageCard[] {
     const card = cardBlocks[idx]!;
     const comTypeRaw = (getAttr(card.openTag, "data-comtype") ?? "0").trim();
     const tab: PackageTab = comTypeRaw === "1" ? "commission" : "non_commission";
-    const airline = (getAttr(card.openTag, "data-airline") ?? "")
+    const rawAirlineAttr = (getAttr(card.openTag, "data-airline") ?? "")
       .replace(/\s+/g, " ")
       .trim();
     const sector = (getAttr(card.openTag, "data-sector") ?? "")
@@ -316,6 +518,19 @@ export function parsePackagesHtml(html: string): UmrahPackageCard[] {
     const rawReturnLeg = routeRows[1]
       ? parseFlightLeg(routeRows[1].innerHtml, sector)
       : null;
+    const inferredAirline =
+      rawAirlineAttr.length === 0
+        ? resolveAirlineMetadata("", [
+            outboundLeg?.flightNumber,
+            rawReturnLeg?.flightNumber,
+          ])
+        : null;
+    const airline =
+      rawAirlineAttr.length > 0
+        ? rawAirlineAttr
+        : inferredAirline && inferredAirline.airlineName !== "Unknown Airline"
+          ? inferredAirline.airlineName
+          : (inferredAirline?.airlineIataCode ?? "");
 
     const attrDepDate = (getAttr(card.openTag, "data-date") ?? "").trim();
     const departureDate = isValidIsoCalendarDate(attrDepDate)
@@ -360,6 +575,12 @@ export function parsePackagesHtml(html: string): UmrahPackageCard[] {
     const rawTransport = (getAttr(card.openTag, "data-transport") ?? "").trim();
     const transportRoute =
       rawTransport.length > 0 ? rawTransport.toUpperCase() : null;
+    const isWithFlightCard =
+      sector.length > 0 || outboundLeg !== null || returnLeg !== null;
+    const includesTransport =
+      rawTransport.length > 0
+        ? !TRANSPORT_NEGATION_RE.test(rawTransport)
+        : isWithFlightCard;
 
     const posterMatch = card.innerHtml.match(/openPoster\(\s*['"]?(\d+)['"]?\s*\)/i);
     const selectMatch = card.innerHtml.match(
@@ -459,8 +680,17 @@ export function parsePackagesHtml(html: string): UmrahPackageCard[] {
         }
       }
 
-      const makkah = parseHotelCell(makkahCellHtml);
-      const madinah = parseHotelCell(madinahCellHtml);
+      const makkah = parseHotelCell(makkahCellHtml, "makkah");
+      const madinah = parseHotelCell(madinahCellHtml, "madinah");
+
+      const orderedRawStays =
+        makkah.stays.length === 2 && madinah.stays.length === 1
+          ? [makkah.stays[0]!, madinah.stays[0]!, makkah.stays[1]!]
+          : [...makkah.stays, ...madinah.stays];
+      const stays: HotelStaySegment[] = orderedRawStays.map((seg, i) => ({
+        ...seg,
+        leg: i + 1,
+      }));
 
       const makkahMissing = makkah.isMissing;
       const madinahMissing = madinah.isMissing;
@@ -531,6 +761,7 @@ export function parsePackagesHtml(html: string): UmrahPackageCard[] {
         totalHotelNights,
         isMakkahOnly,
         isCompleteDualHaramStay,
+        ...(stays.length > 0 ? { stays } : {}),
         dataWarnings,
         basePricesPkr,
       });
@@ -603,6 +834,7 @@ export function parsePackagesHtml(html: string): UmrahPackageCard[] {
       seatsAvailable,
       cardMinDistanceM,
       transportRoute,
+      includesTransport,
       outboundLeg,
       returnLeg,
       hotelOptions,

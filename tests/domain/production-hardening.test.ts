@@ -133,17 +133,23 @@ describe("Spec 0008 production hardening: FIFO mutex, travel-trade aliases, inco
   });
 
   it("delivers Group Tickets v2 nearMisses when a requested date has insufficient seats + clientBudgetPkr margin guard (AC-5)", () => {
-    const tickets = parseTicketsHtml(sampleTicketsHtml, "umrah");
+    const tickets = parseTicketsHtml(sampleTicketsHtml, "umrah", {
+      todayPkt: "2026-12-01",
+    });
 
     // Request 3 seats on exact date 2026-12-03 with airline="Saudia":
     // AG#3640 on 2026-12-03 has only 1 seat left -> 0 exact matches, but nearMisses surfaces AG#3641 (2026-12-04, 14 seats) AND AG#3640!
-    const exactDec3 = searchGroupTickets(tickets, {
-      airline: "Saudia",
-      sector: "Lahore",
-      departureDateFrom: "2026-12-03",
-      departureDateTo: "2026-12-03",
-      pax: { adults: 3, children: 0, infants: 0 },
-    });
+    const exactDec3 = searchGroupTickets(
+      tickets,
+      {
+        airline: "Saudia",
+        sector: "Lahore",
+        departureDateFrom: "2026-12-03",
+        departureDateTo: "2026-12-03",
+        pax: { adults: 3, children: 0, infants: 0 },
+      },
+      { todayPkt: "2026-12-01" },
+    );
 
     expect(exactDec3.matchedCount).toBe(0);
     expect(exactDec3.nearMisses.length).toBeGreaterThanOrEqual(2);
@@ -162,13 +168,17 @@ describe("Spec 0008 production hardening: FIFO mutex, travel-trade aliases, inco
 
     // Budget + Margin guard on tickets: clientBudgetPkr=190,000 with minMarginPerPersonPkr=6,000 -> wholesale cap 184,000
     // Excludes AG#3640 (185,000) and matches AG#3641 (182,000 + 6,000 = 188,000 retail)
-    const guarded = searchGroupTickets(tickets, {
-      airline: "SV",
-      sector: "LHE",
-      clientBudgetPkr: 190_000,
-      minMarginPerPersonPkr: 6_000,
-      minSeats: 1,
-    });
+    const guarded = searchGroupTickets(
+      tickets,
+      {
+        airline: "SV",
+        sector: "LHE",
+        clientBudgetPkr: 190_000,
+        minMarginPerPersonPkr: 6_000,
+        minSeats: 1,
+      },
+      { todayPkt: "2026-12-01" },
+    );
     expect(guarded.matchedCount).toBe(1);
     expect(guarded.results[0]?.groupId).toBe("3641");
     expect(guarded.results[0]?.adultRetailPkr).toBe(188_000);

@@ -39,8 +39,14 @@ describe("Spec 0009 final 7 perfection items: directional sectors, deadlines, bl
       matchesSectorQuery("LHE-JED-LHE", ["Lahore", "Jeddah"], "Jeddah to Lahore"),
     ).toBe(false);
 
-    const tickets = parseTicketsHtml(sampleTicketsHtml, "all");
-    const oneWaysOnly = searchGroupTickets(tickets, { tripType: "one_way" });
+    const tickets = parseTicketsHtml(sampleTicketsHtml, "all", {
+      todayPkt: "2026-12-01",
+    });
+    const oneWaysOnly = searchGroupTickets(
+      tickets,
+      { tripType: "one_way" },
+      { todayPkt: "2026-12-01" },
+    );
     expect(oneWaysOnly.matchedCount).toBe(1);
     expect(oneWaysOnly.results[0]?.sector).toBe("LHE-DXB");
   });
@@ -95,7 +101,9 @@ describe("Spec 0009 final 7 perfection items: directional sectors, deadlines, bl
 
   it("evaluates Full Package vs Group Ticket implied land cost and DIY comparison (AC-6)", () => {
     const cards = parsePackagesHtml(samplePackagesHtml);
-    const tickets = parseTicketsHtml(sampleTicketsHtml, "umrah");
+    const tickets = parseTicketsHtml(sampleTicketsHtml, "umrah", {
+      todayPkt: "2026-12-01",
+    });
     const saudiaPkg = cards.find((c) => c.packageCode === "UPV690")!;
 
     // UPV690 departs 2026-12-04 on Saudia LHE-JED-LHE (Quad = 253,000);

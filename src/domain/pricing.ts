@@ -3,6 +3,17 @@ import { z } from "zod";
 export const ROOM_TIERS = ["sharing", "quint", "quad", "triple", "double"] as const;
 export type RoomTier = (typeof ROOM_TIERS)[number];
 
+export const ROOM_TIER_MULTIPLES: Readonly<Record<RoomTier, number>> = {
+  sharing: 1,
+  double: 2,
+  triple: 3,
+  quad: 4,
+  quint: 5,
+};
+
+export const DEFAULT_UPSKY_INFANT_NET_PKR = 72_000;
+export const MIN_INFANT_MARKUP_FLOOR_PKR = 2_500;
+
 export const PACKAGE_TABS = ["non_commission", "commission"] as const;
 export type PackageTab = (typeof PACKAGE_TABS)[number];
 
@@ -33,15 +44,26 @@ export const FamilyPaxSchema = z.object({
 
 export type FamilyPax = z.infer<typeof FamilyPaxSchema>;
 
-export const RoomAllocationItemSchema = z.object({
-  tier: z.enum(ROOM_TIERS),
-  beds: z
-    .number()
-    .int()
-    .min(1)
-    .max(50)
-    .describe("Number of bed-occupying pilgrims (adults + children) assigned to this room tier."),
-});
+export const RoomAllocationItemSchema = z
+  .object({
+    tier: z.enum(ROOM_TIERS),
+    beds: z
+      .number()
+      .int()
+      .min(1)
+      .max(50)
+      .describe("Number of bed-occupying pilgrims (adults + children) assigned to this room tier."),
+  })
+  .superRefine((item, ctx) => {
+    const multiple = ROOM_TIER_MULTIPLES[item.tier];
+    if (item.beds % multiple !== 0) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["beds"],
+        message: `Whole-room multiple required for ${item.tier}: beds (${item.beds}) must be a multiple of ${multiple}.`,
+      });
+    }
+  });
 
 export type RoomAllocationItem = z.infer<typeof RoomAllocationItemSchema>;
 
@@ -108,6 +130,62 @@ export function applyRetailMarkup(
   return {
     retailUnitPkr: Math.round(basePkr) + fixed,
     markupPerPersonPkr: fixed,
+  };
+}
+
+/**
+ * Unified infant retail markup formula (Spec 0064 AC-2 / MCP-02 / MCP-15).
+ * - Returns null when netPkr is null/undefined/non-finite/<= 0 (CONST-DOM-01).
+ * - When explicit infantMarkupPkr >= 0 is provided, returns net + round(infantMarkupPkr).
+ * - When markup is 'none' or <= 0, returns net (+0, no phantom floor).
+ * - When positive 'percent' markup is applied: net + Math.max(2500, Math.round(net * pct / 100)).
+ * - When positive 'fixed_pkr' markup is applied: net + Math.max(2500, Math.round(flat * 0.25)).
+ */
+export function computeInfantRetailPricePkr(
+  netPkr: number | null | undefined,
+  markup: MarkupConfig = { type: "none", value: 0 },
+  infantMarkupPkr?: number,
+): { retailInfantPkr: number | null; markupPerInfantPkr: number } {
+  if (
+    netPkr === null ||
+    netPkr === undefined ||
+    !Number.isFinite(netPkr) ||
+    netPkr <= 0
+  ) {
+    return { retailInfantPkr: null, markupPerInfantPkr: 0 };
+  }
+  const baseNet = Math.round(netPkr);
+  if (
+    infantMarkupPkr !== undefined &&
+    Number.isFinite(infantMarkupPkr) &&
+    infantMarkupPkr >= 0
+  ) {
+    const bump = Math.round(infantMarkupPkr);
+    return {
+      retailInfantPkr: baseNet + bump,
+      markupPerInfantPkr: bump,
+    };
+  }
+  if (
+    markup.type === "none" ||
+    !Number.isFinite(markup.value) ||
+    markup.value <= 0
+  ) {
+    return { retailInfantPkr: baseNet, markupPerInfantPkr: 0 };
+  }
+  const bump =
+    markup.type === "percent"
+      ? Math.max(
+          MIN_INFANT_MARKUP_FLOOR_PKR,
+          Math.round((baseNet * markup.value) / 100),
+        )
+      : Math.max(
+          MIN_INFANT_MARKUP_FLOOR_PKR,
+          Math.round(markup.value * 0.25),
+        );
+  return {
+    retailInfantPkr: baseNet + bump,
+    markupPerInfantPkr: bump,
   };
 }
 
@@ -251,6 +329,12 @@ export function computeMixedRoomAllocationPricing(params: {
   let anyOnRequest = false;
 
   const lines: MixedRoomAllocationLine[] = params.allocations.map((item) => {
+    const multiple = ROOM_TIER_MULTIPLES[item.tier];
+    if (!Number.isInteger(item.beds) || item.beds <= 0 || item.beds % multiple !== 0) {
+      throw new Error(
+        `Whole-room multiple required for ${item.tier}: beds (${item.beds}) must be a positive multiple of ${multiple}.`,
+      );
+    }
     const tierPricing = params.allRoomPricing[item.tier];
     totalBedsAndSeats += item.beds;
     if (

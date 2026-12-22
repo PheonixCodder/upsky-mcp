@@ -35,11 +35,15 @@ describe("CONST-SEC-03 pilgrim quote & Al Ramlah Studio redaction guarantees", (
       pax: { adults: 2, children: 1, infants: 1, infantPricePkr: 35_000 },
     });
 
-    const tickets = searchGroupTickets(parseTicketsHtml(ticketsHtml, "umrah"), {
-      sector: "LHE-JED-LHE",
-      pax: { adults: 2, children: 0, infants: 1 },
-      markup: { type: "fixed_pkr", value: 4_500 },
-    });
+    const tickets = searchGroupTickets(
+      parseTicketsHtml(ticketsHtml, "umrah", { todayPkt: "2026-12-01" }),
+      {
+        sector: "LHE-JED-LHE",
+        pax: { adults: 2, children: 0, infants: 1 },
+        markup: { type: "fixed_pkr", value: 4_500 },
+      },
+      { todayPkt: "2026-12-01" },
+    );
 
     const quote = formatAlRamlahWhatsappQuote({
       customerName: "Haji Tariq (via UpSky AG# 3641)",

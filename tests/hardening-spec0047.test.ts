@@ -29,7 +29,11 @@ import {
 import { computeRoomTierPricing } from "../src/domain/pricing.js";
 import { searchAndRankPackageOptions } from "../src/domain/ranking.js";
 import {
+  AlRamlahVendorSyncCalculatorCatalogHotelV2Schema,
+  AlRamlahVendorSyncHotelOptionV2Schema,
+  AlRamlahVendorSyncHotelV2Schema,
   AlRamlahVendorSyncPayloadV2Schema,
+  MAX_VENDOR_SYNC_HOTEL_NAME_LENGTH,
   assertAllowedAlRamlahSyncUrl,
   buildAlRamlahVendorSyncV2,
   mapUpskyTicketCategory,
@@ -126,82 +130,88 @@ describe("Spec 0047 UpSky MCP Hardening (E-083..E-102, 100% Offline)", () => {
   });
 
   it("E-083: exports 0-seat bookable packages & tickets as sold_out instead of dropping them, and waits for jQuery.active === 0 + 2 stable AJAX ticks", async () => {
-    const zeroSeatPkgHtml = packagesFixtureHtml.replace(
-      'data-seats="16"',
-      'data-seats="0"',
-    );
-    const zeroSeatTixHtml = ticketsFixtureHtml.replace(
-      'data-ava_seats="1"',
-      'data-ava_seats="0"',
-    );
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-01T12:00:00.000Z"));
+    try {
+      const zeroSeatPkgHtml = packagesFixtureHtml.replace(
+        'data-seats="16"',
+        'data-seats="0"',
+      );
+      const zeroSeatTixHtml = ticketsFixtureHtml.replace(
+        'data-ava_seats="1"',
+        'data-ava_seats="0"',
+      );
 
-    const visited: string[] = [];
-    let currentUrl = "https://upsky.pk/index.php";
-    const ajaxStates = [
-      { loadingVisible: true, rowCount: 1, jqueryActive: 1 },
-      { loadingVisible: false, rowCount: 2, jqueryActive: 1 },
-      { loadingVisible: false, rowCount: 4, jqueryActive: 0 },
-      { loadingVisible: false, rowCount: 4, jqueryActive: 0 },
-      { loadingVisible: false, rowCount: 4, jqueryActive: 0 },
-    ];
-    let evalCallIdx = 0;
+      const visited: string[] = [];
+      let currentUrl = "https://upsky.pk/index.php";
+      const ajaxStates = [
+        { loadingVisible: true, rowCount: 1, jqueryActive: 1 },
+        { loadingVisible: false, rowCount: 2, jqueryActive: 1 },
+        { loadingVisible: false, rowCount: 4, jqueryActive: 0 },
+        { loadingVisible: false, rowCount: 4, jqueryActive: 0 },
+        { loadingVisible: false, rowCount: 4, jqueryActive: 0 },
+      ];
+      let evalCallIdx = 0;
 
-    mockChromeState.page = {
-      url: () => currentUrl,
-      isClosed: () => false,
-      goto: async (url: string) => {
-        visited.push(url);
-        currentUrl = url;
-        return { status: () => 200 } as unknown as Response;
-      },
-      content: async () =>
-        currentUrl.includes("package2") ? zeroSeatPkgHtml : zeroSeatTixHtml,
-      waitForTimeout: async () => undefined,
-      evaluate: async (_fn: unknown, arg?: unknown) => {
-        if (typeof arg === "object" && arg !== null && "groupsDataSel" in arg) {
-          const state =
-            ajaxStates[Math.min(evalCallIdx, ajaxStates.length - 1)]!;
-          evalCallIdx += 1;
-          return state;
-        }
-        return {
-          hasPasswordInput: false,
-          hasLoginNowLink: false,
-          detectedAgencyName: "Al Ramlah Travels",
-          hasPortalShellSignal: true,
-          isChallengeOrErrorPage: false,
-        };
-      },
-      locator: () => ({
-        count: async () => 0,
-        first: () => ({
-          waitFor: async () => undefined,
-          innerText: async () => "",
+      mockChromeState.page = {
+        url: () => currentUrl,
+        isClosed: () => false,
+        goto: async (url: string) => {
+          visited.push(url);
+          currentUrl = url;
+          return { status: () => 200 } as unknown as Response;
+        },
+        content: async () =>
+          currentUrl.includes("package2") ? zeroSeatPkgHtml : zeroSeatTixHtml,
+        waitForTimeout: async () => undefined,
+        evaluate: async (_fn: unknown, arg?: unknown) => {
+          if (typeof arg === "object" && arg !== null && "groupsDataSel" in arg) {
+            const state =
+              ajaxStates[Math.min(evalCallIdx, ajaxStates.length - 1)]!;
+            evalCallIdx += 1;
+            return state;
+          }
+          return {
+            hasPasswordInput: false,
+            hasLoginNowLink: false,
+            detectedAgencyName: "Al Ramlah Travels",
+            hasPortalShellSignal: true,
+            isChallengeOrErrorPage: false,
+          };
+        },
+        locator: () => ({
+          count: async () => 0,
+          first: () => ({
+            waitFor: async () => undefined,
+            innerText: async () => "",
+          }),
         }),
-      }),
-    } as unknown as Page;
+      } as unknown as Page;
 
-    const core = new LocalCore();
-    const exported = await core.exportAlramlah({
-      includePackages: true,
-      includeTickets: true,
-      ticketCategory: "all",
-      ticketLimit: 0,
-      refresh: true,
-    });
+      const core = new LocalCore();
+      const exported = await core.exportAlramlah({
+        includePackages: true,
+        includeTickets: true,
+        ticketCategory: "all",
+        ticketLimit: 0,
+        refresh: true,
+      });
 
-    // Waited past partial AJAX ticks (1 + 2 + 4 + 4 + 4 => 5 polls)
-    expect(evalCallIdx).toBe(5);
-    expect(visited.some((u) => u.includes("package2"))).toBe(true);
-    expect(visited.some((u) => u.includes("groups"))).toBe(true);
-    const pkg683 = exported.packages.find(
-      (p) => p.flightGroupKey === "upsky:pkg:683",
-    );
-    expect(pkg683?.seatsAvailable).toBe(0);
-    const tix3640 = exported.tickets.find(
-      (t) => t.vendorExternalRef === "upsky-tix:3640",
-    );
-    expect(tix3640?.seatsAvailable).toBe(0);
+      // Waited past partial AJAX ticks (1 + 2 + 4 + 4 + 4 => 5 polls)
+      expect(evalCallIdx).toBe(5);
+      expect(visited.some((u) => u.includes("package2"))).toBe(true);
+      expect(visited.some((u) => u.includes("groups"))).toBe(true);
+      const pkg683 = exported.packages.find(
+        (p) => p.flightGroupKey === "upsky:pkg:683",
+      );
+      expect(pkg683?.seatsAvailable).toBe(0);
+      const tix3640 = exported.tickets.find(
+        (t) => t.vendorExternalRef === "upsky-tix:3640",
+      );
+      expect(tix3640?.seatsAvailable).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("E-084, E-086, E-100: clamps negative attributes, parses commas, validates Gregorian dates, handles Dec->Jan rollover, normalizes times/IATAs, and isolates bad rows", () => {
@@ -350,7 +360,9 @@ describe("Spec 0047 UpSky MCP Hardening (E-083..E-102, 100% Offline)", () => {
       </table>
     `;
 
-    const rows = parseCompactViewTicketsHtml(trickyCompactHtml);
+    const rows = parseCompactViewTicketsHtml(trickyCompactHtml, {
+      todayPkt: "2026-12-01",
+    });
     expect(rows.some((r) => r.groupId === "7701")).toBe(false);
     const omr = rows.find((r) => r.groupId === "7702");
     expect(omr?.currency).toBe("OMR");
@@ -601,7 +613,7 @@ describe("Spec 0047 UpSky MCP Hardening (E-083..E-102, 100% Offline)", () => {
     expect(dupCards[0]?.hotelOptions[0]?.hotelOptionId).toBe("999~1707");
     expect(dupCards[0]?.hotelOptions[1]?.hotelOptionId).toBe("999~1708");
 
-    // E-098 portalMeta omitted when non-commission only, E-099 dynamic includesTransport
+    // E-098/E-103 portalMeta emitted whenever packages.length > 0 && effectiveCommissionMeta !== undefined, E-099 dynamic includesTransport
     const nonCommCard = dupCards[0]!;
     const rankedNonComm = searchAndRankPackageOptions([dupCards[0]!], {
       tab: "commission",
@@ -617,12 +629,16 @@ describe("Spec 0047 UpSky MCP Hardening (E-083..E-102, 100% Offline)", () => {
       upskyCommissionAppliedPkr: 22_000,
       exportedAtIso: "2026-12-09T00:00:00.000Z",
     });
-    expect(noCommPayload.portalMeta).toBeUndefined();
+    expect(noCommPayload.portalMeta).toEqual({
+      commissionAppliedPkr: 22_000,
+      upskyCommissionAppliedPkr: 22_000,
+      priceBasis: "b2b_net",
+    });
     expect(noCommPayload.packages[0]?.includesTransport).toBe(true);
     expect(nonCommCard.packageId).toBe("683");
     expect(rankedNonComm.results[0]?.optionKey).toContain("683:999");
 
-    // Card 2 (UPV612) has data-transport="" -> includesTransport: false
+    // Card 2 (UPV612) has data-transport="" -> Spec 0064 MCP-01 defaults package2 with_flight cards to includesTransport: true
     const card612Ranked = searchAndRankPackageOptions([cleanCards[1]!], {
       tab: "commission",
     });
@@ -631,10 +647,11 @@ describe("Spec 0047 UpSky MCP Hardening (E-083..E-102, 100% Offline)", () => {
       upskyCommissionAppliedPkr: 22_000,
       exportedAtIso: "2026-12-09T00:00:00.000Z",
     });
-    expect(payload612.packages[0]?.includesTransport).toBe(false);
+    expect(payload612.packages[0]?.includesTransport).toBe(true);
     expect(payload612.portalMeta).toEqual({
       commissionAppliedPkr: 22_000,
       upskyCommissionAppliedPkr: 22_000,
+      priceBasis: "commission_gross",
     });
   });
 
@@ -959,5 +976,157 @@ describe("Spec 0047 UpSky MCP Hardening (E-083..E-102, 100% Offline)", () => {
     await expect(
       ensureAuthenticated(cfPage, { cooldownFilePath: authCooldownFile }),
     ).rejects.toBeInstanceOf(UpskyCooldownError);
+  });
+
+  it("E-103: always emits portalMeta for non-empty package exports with explicit commission and enforces <=160-char hotel name parity", () => {
+    const cleanCards = parsePackagesHtml(packagesFixtureHtml);
+    const onlyNonComm = searchAndRankPackageOptions([cleanCards[0]!], {
+      tab: "non_commission",
+    });
+
+    // 1. Explicit 0 commission on non-commission-only package export still emits portalMeta
+    const zeroCommPayload = buildAlRamlahVendorSyncV2({
+      packages: onlyNonComm.results,
+      upskyCommissionAppliedPkr: 0,
+      exportedAtIso: "2026-12-14T00:00:00.000Z",
+    });
+    expect(zeroCommPayload.portalMeta).toEqual({
+      commissionAppliedPkr: 0,
+      upskyCommissionAppliedPkr: 0,
+      priceBasis: "b2b_net",
+    });
+
+    // 2. Undefined commission on non-commission-only package export omits portalMeta
+    const undefinedCommPayload = buildAlRamlahVendorSyncV2({
+      packages: onlyNonComm.results,
+      exportedAtIso: "2026-12-14T00:00:00.000Z",
+    });
+    expect(undefinedCommPayload.portalMeta).toBeUndefined();
+
+    // 3. Empty packages (ticket-only export) omits portalMeta even when commission is passed
+    const emptyPackagesPayload = buildAlRamlahVendorSyncV2({
+      packages: [],
+      tickets: [],
+      upskyCommissionAppliedPkr: 22_000,
+      exportedAtIso: "2026-12-14T00:00:00.000Z",
+    });
+    expect(emptyPackagesPayload.portalMeta).toBeUndefined();
+
+    // 4. >=161-char hotel names are sliced to <= 160 chars across domain, hotels scraper, and v2 sync export
+    expect(MAX_VENDOR_SYNC_HOTEL_NAME_LENGTH).toBe(160);
+    const overlongMakkah = `Grand Haramain Royal Residence Tower ${"M".repeat(165)}`;
+    const overlongMadinah = `Madinah Prophet Mosque Front Suite ${"D".repeat(165)}`;
+    expect(overlongMakkah.length).toBeGreaterThan(180);
+
+    const cleaned = cleanCatalogHotelName(overlongMakkah);
+    expect(cleaned.cleanName.length).toBeLessThanOrEqual(160);
+
+    const scrapedHotels = parseHotelRatesHtml(
+      `<table><tr><td>${overlongMakkah}</td><td>Makkah</td><td>250m</td><td>35,000</td><td>18,000</td></tr></table>`,
+      "makkah",
+    );
+    expect(scrapedHotels).toHaveLength(1);
+    expect(scrapedHotels[0]!.name.length).toBeLessThanOrEqual(160);
+
+    const baseOpt = onlyNonComm.results[0]!;
+    const mutatedOpt = {
+      ...baseOpt,
+      makkahHotel: overlongMakkah,
+      madinahHotel: overlongMadinah,
+    };
+    const mutatedCard = {
+      ...cleanCards[0]!,
+      hotelOptions: cleanCards[0]!.hotelOptions.map((h, idx) =>
+        idx === 0
+          ? {
+              ...h,
+              makkah: { ...h.makkah, name: overlongMakkah },
+              madinah: { ...h.madinah, name: overlongMadinah },
+            }
+          : h,
+      ),
+    };
+
+    const clampedPayload = buildAlRamlahVendorSyncV2({
+      packages: [mutatedOpt],
+      sourcePackages: [mutatedCard],
+      extraCatalogHotels: [
+        {
+          vendorHotelRef: "upsky-hotel:makkah:overlong-extra",
+          name: overlongMakkah,
+          city: "makkah",
+          stars: 5,
+          distanceMeters: 250,
+          isShuttle: false,
+          road: "Ajyad Street",
+          sharingNetNightlyPkr: 18_000,
+          privateRoomNetNightlyPkr: 35_000,
+        },
+      ],
+      includeCalculatorCatalog: true,
+      upskyCommissionAppliedPkr: 22_000,
+      exportedAtIso: "2026-12-14T00:00:00.000Z",
+    });
+
+    expect(clampedPayload.packages).toHaveLength(1);
+    expect(clampedPayload.packages[0]!.makkahHotel.name.length).toBeLessThanOrEqual(
+      160,
+    );
+    expect(
+      clampedPayload.packages[0]!.madinahHotel?.name.length ?? 0,
+    ).toBeLessThanOrEqual(160);
+    expect(
+      clampedPayload.packages[0]!.hotelOptions?.[0]?.makkahHotel.name.length ?? 0,
+    ).toBeLessThanOrEqual(160);
+    for (const catHotel of clampedPayload.calculatorCatalog?.hotels ?? []) {
+      expect(catHotel.name.length).toBeLessThanOrEqual(160);
+    }
+
+    // Raw >160-char schemas reject deterministically matching web/lib/validations/vendor-sync.ts
+    expect(
+      AlRamlahVendorSyncHotelV2Schema.safeParse({
+        name: "H".repeat(161),
+        stars: 4,
+        distanceMeters: 400,
+        isShuttle: false,
+        road: null,
+      }).success,
+    ).toBe(false);
+    expect(
+      AlRamlahVendorSyncHotelOptionV2Schema.safeParse({
+        optionRef: "opt-overlong",
+        title: "Option Overlong",
+        makkahNights: 7,
+        madinahNights: 7,
+        makkahHotel: {
+          name: "H".repeat(161),
+          stars: null,
+          distanceMeters: 400,
+          isShuttle: false,
+          road: null,
+        },
+        madinahHotel: null,
+        trueNetPkr: {
+          sharing: 210_000,
+          quint: null,
+          quad: 220_000,
+          triple: 235_000,
+          double: 260_000,
+          childWithoutBed: null,
+          infant: null,
+        },
+      }).success,
+    ).toBe(false);
+    expect(
+      AlRamlahVendorSyncCalculatorCatalogHotelV2Schema.safeParse({
+        vendorHotelRef: "ref-overlong",
+        name: "H".repeat(161),
+        city: "makkah",
+        stars: 4,
+        distanceMeters: 400,
+        isShuttle: false,
+        road: null,
+      }).success,
+    ).toBe(false);
   });
 });

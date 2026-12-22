@@ -19,6 +19,25 @@ logger.info("upsky-mcp initialized", {
   port: coordinator.port,
 });
 
+let shuttingDown = false;
+const handleShutdown = (signal: NodeJS.Signals): void => {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  logger.info("upsky-mcp shutting down", { signal, role: coordinator.role });
+  void coordinator
+    .close()
+    .catch((err: unknown) => {
+      logger.warn("Error closing UpSky coordinator during shutdown", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    })
+    .finally(() => {
+      process.exit(0);
+    });
+};
+process.once("SIGINT", () => handleShutdown("SIGINT"));
+process.once("SIGTERM", () => handleShutdown("SIGTERM"));
+
 const server = new McpServer({ name: "upsky-mcp", version: "0.1.0" });
 
 type ToolResult = {
