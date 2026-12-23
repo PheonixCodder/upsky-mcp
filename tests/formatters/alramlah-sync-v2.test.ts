@@ -145,7 +145,7 @@ describe("Spec 0010 Al Ramlah Vendor Sync v2 contract, config & push client", ()
       exportedAtIso: "2026-11-27T18:00:00.000Z",
     });
 
-    expect(payloadFromZeroSearch.schemaVersion).toBe("al-ramlah-vendor-sync/v2");
+    expect(payloadFromZeroSearch.schemaVersion).toBe("al-ramlah-vendor-sync/v2.1");
     expect(payloadFromZeroSearch.vendor).toBe("upsky");
     expect(payloadFromZeroSearch.portalMeta).toEqual({
       commissionAppliedPkr: 9_500,
@@ -216,7 +216,7 @@ describe("Spec 0010 Al Ramlah Vendor Sync v2 contract, config & push client", ()
     expect(pkg690Pre.trueNetPkr).toEqual(pkg690Zero.trueNetPkr);
   });
 
-  it("maps all 6 UpSky ticket tabs (umrah, ksa, uae, oman, bahrain, uk) into canonical v2 ticket categories (AC-3)", () => {
+  it("maps valid UpSky ticket tabs (umrah, ksa, uae, oman, uk, and BAH via all fallback) into canonical v2.1 ticket categories (AC-3)", () => {
     const parsedFromHtml = parseTicketsHtml(ticketsHtml, "umrah", {
       todayPkt: "2026-12-01",
     });
@@ -276,7 +276,7 @@ describe("Spec 0010 Al Ramlah Vendor Sync v2 contract, config & push client", ()
       makeTicketFixture({
         groupId: "4004",
         category: "all",
-        tabCategory: "bahrain",
+        tabCategory: "all",
         groupCategoryLabel: "BAHRAIN ONE WAY",
         airline: "gulf air",
         outboundFlight: "GF 765",
@@ -419,7 +419,7 @@ describe("Spec 0010 Al Ramlah Vendor Sync v2 contract, config & push client", ()
     expect(JSON.parse(String(calledInit?.body))).toEqual(payload);
     expect(result.ok).toBe(true);
     expect(result.status).toBe(200);
-    expect(result.schemaVersion).toBe("al-ramlah-vendor-sync/v2");
+    expect(result.schemaVersion).toBe("al-ramlah-vendor-sync/v2.1");
     expect(result.packagesPushed).toBe(1);
     expect(result.ticketsPushed).toBe(0);
     expect(result.response).toEqual({

@@ -222,9 +222,9 @@ server.registerTool(
 server.registerTool(
   "upsky_export_alramlah",
   {
-    title: "Export UpSky packages & tickets as Al Ramlah Vendor Sync v2 JSON",
+    title: "Export UpSky packages & tickets as Al Ramlah Vendor Sync v2.1 JSON",
     description:
-      "Export all or filtered UpSky Full Umrah Packages (optional groupByFlightMatrix, includeIncompleteStays, includeCalculatorCatalog, limit=0 unlimited) and optional Group Air Tickets across all tabs (includeCallNow, ticketLimit=0 unlimited) into al-ramlah-vendor-sync/v2 JSON (OD-07 agency-internal use only).",
+      "Export all or filtered UpSky Full Umrah Packages (optional groupByFlightMatrix, includeIncompleteStays, includeCalculatorCatalog, limit=0 unlimited) and optional Group Air Tickets across all tabs (includeCallNow, ticketLimit=0 unlimited) into al-ramlah-vendor-sync/v2.1 JSON (OD-07 agency-internal use only).",
     inputSchema: shapes.exportAlramlah,
     annotations: { readOnlyHint: true, openWorldHint: false },
   },
@@ -237,9 +237,9 @@ server.registerTool(
 server.registerTool(
   "upsky_push_alramlah",
   {
-    title: "Push UpSky packages & tickets (v2) to Al Ramlah Travels",
+    title: "Push UpSky packages & tickets (v2.1) to Al Ramlah Travels",
     description:
-      "Build an al-ramlah-vendor-sync/v2 payload (packages[] + tickets[] + optional hotelOptions/calculatorCatalog with trueNetPkr) and POST it with Bearer auth to Al Ramlah Travels (/api/admin/vendor-sync). Enforces URL allowlist (never upsky.pk per CONST-SEC-01) and agency-internal OD-07 contract.",
+      "Build an al-ramlah-vendor-sync/v2.1 payload (packages[] + tickets[] + optional hotelOptions/calculatorCatalog with trueNetPkr) and POST it with Bearer auth to Al Ramlah Travels (/api/admin/vendor-sync). Enforces URL allowlist (never upsky.pk per CONST-SEC-01) and agency-internal OD-07 contract.",
     inputSchema: shapes.pushAlramlah,
     annotations: {
       readOnlyHint: false,

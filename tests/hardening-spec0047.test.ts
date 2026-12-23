@@ -850,19 +850,28 @@ describe("Spec 0047 UpSky MCP Hardening (E-083..E-102, 100% Offline)", () => {
     trackerNow += 2_000;
     expect(tracker.listSummaries()).toHaveLength(0);
 
-    // 5. Cloudflare / HTTP 500 session & breaker + [::1] + jinnah vendor enum
+    // 5. Cloudflare / HTTP 500 session & breaker + [::1] + strict upsky vendor literal
     expect(() =>
       assertAllowedAlRamlahSyncUrl("http://[::1]:3000/api/admin/vendor-sync"),
     ).not.toThrow();
     expect(
       AlRamlahVendorSyncPayloadV2Schema.safeParse({
-        schemaVersion: "al-ramlah-vendor-sync/v2",
-        vendor: "jinnah",
+        schemaVersion: "al-ramlah-vendor-sync/v2.1",
+        vendor: "upsky",
         exportedAtIso: "2026-12-09T00:00:00.000Z",
         packages: [],
         tickets: [],
       }).success,
     ).toBe(true);
+    expect(
+      AlRamlahVendorSyncPayloadV2Schema.safeParse({
+        schemaVersion: "al-ramlah-vendor-sync/v2.1",
+        vendor: "jinnah",
+        exportedAtIso: "2026-12-09T00:00:00.000Z",
+        packages: [],
+        tickets: [],
+      }).success,
+    ).toBe(false);
 
     // Positive portal signal required for signedIn: true (HTTP 500 or blank page rejected)
     expect(

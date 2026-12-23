@@ -432,7 +432,7 @@ describe("Spec 0064 AC-2 UpSky MCP v2 data-integrity & contract unification", ()
     });
     expect(saudiaHits.matchedCount).toBe(1);
 
-    // 2. Dead bahrain_one_way removed from exportAlramlah schema while legacy mapper stays graceful
+    // 2. Dead bahrain & bahrain_one_way tabs removed from exportAlramlah schema while BAH airport fallback still classifies as gulf_other
     const exportSchema = z.object(shapes.exportAlramlah);
     expect(
       exportSchema.safeParse({ ticketCategory: "bahrain_one_way" }).success,
@@ -444,8 +444,10 @@ describe("Spec 0064 AC-2 UpSky MCP v2 data-integrity & contract unification", ()
       exportSchema.safeParse({ tab: "bahrain_one_way" }).success,
     ).toBe(false);
     expect(exportSchema.safeParse({ ticketCategory: "bahrain" }).success).toBe(
-      true,
+      false,
     );
+    expect(exportSchema.safeParse({ ticketTab: "bahrain" }).success).toBe(false);
+    expect(exportSchema.safeParse({ tab: "bahrain" }).success).toBe(false);
     const dummyTicket: GroupTicketRow = {
       groupId: "99",
       agCode: "AG#99",
@@ -479,7 +481,7 @@ describe("Spec 0064 AC-2 UpSky MCP v2 data-integrity & contract unification", ()
     };
     expect(
       mapUpskyTicketCategory(
-        { ...dummyTicket, tabCategory: "bahrain_one_way" },
+        { ...dummyTicket, tabCategory: "all" },
         "LHE",
         "BAH",
       ),

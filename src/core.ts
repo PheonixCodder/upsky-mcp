@@ -154,7 +154,6 @@ const TICKET_SYNC_TABS = [
   "ksa",
   "uae",
   "oman",
-  "bahrain",
   "uk",
 ] as const;
 
@@ -178,7 +177,6 @@ function mapSyncTabToTicketCategory(tab: TicketSyncTab): TicketCategory {
   if (tab === "ksa") return "ksa_one_way";
   if (tab === "uae") return "uae_one_way";
   if (tab === "oman") return "oman_one_way";
-  if (tab === "bahrain") return "all";
   if (tab === "uk") return "uk_one_way";
   return tab;
 }
@@ -210,7 +208,7 @@ const exportAlramlahObject = z.object({
     .enum(ALL_SYNC_TABS)
     .optional()
     .describe(
-      "Package tab ('both' | 'non_commission' | 'commission') or ticket tab ('umrah' | 'ksa' | 'uae' | 'oman' | 'bahrain' | 'uk' | 'all').",
+      "Package tab ('both' | 'non_commission' | 'commission') or ticket tab ('umrah' | 'ksa' | 'uae' | 'oman' | 'uk' | 'all').",
     ),
   packageTab: z
     .enum(["both", "non_commission", "commission"])
@@ -223,7 +221,7 @@ const exportAlramlahObject = z.object({
   ticketTab: z
     .enum(TICKET_SYNC_TABS)
     .optional()
-    .describe("Alias for ticketCategory ('umrah' | 'ksa' | 'uae' | 'oman' | 'bahrain' | 'uk' | 'all')."),
+    .describe("Alias for ticketCategory ('umrah' | 'ksa' | 'uae' | 'oman' | 'uk' | 'all')."),
   sweepAllTicketCategories: z
     .boolean()
     .default(false)
@@ -906,13 +904,6 @@ export class LocalCore implements Core {
 
       const baseRows: TicketSyncInput[] = rawFetchedTickets
         .filter((row) => row.currency === "PKR" && row.adultFarePkr > 0)
-        .filter((row) =>
-          effectiveTab === "bahrain"
-            ? /\bbahrain\b|\bbah\b/i.test(
-                `${row.groupCategoryLabel} ${row.sector} ${row.routeLabel}`,
-              )
-            : true,
-        )
         .map((row) => ({
           ...row,
           tabCategory:
@@ -999,7 +990,7 @@ export class LocalCore implements Core {
       packages: selectedPackages,
       sourcePackages: sourcePackageCards,
       tickets: selectedTickets,
-      upskyCommissionAppliedPkr: parsed.commissionPerPersonPkr,
+      commissionAppliedPkr: parsed.commissionPerPersonPkr,
       ...(parsed.infantBaseNetPkr !== undefined
         ? { infantBaseNetPkr: parsed.infantBaseNetPkr }
         : {}),
