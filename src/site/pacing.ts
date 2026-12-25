@@ -7,6 +7,8 @@ import { HOME_DIR, atomicWriteFileSync } from "../platform.js";
 export const UPSKY_COOLDOWN_DURATION_MS = 60 * 60 * 1_000;
 export const UPSKY_PACING_MIN_JITTER_MS = 5_000;
 export const UPSKY_PACING_MAX_JITTER_MS = 9_000;
+export const UPSKY_MAX_REQUESTS_PER_MINUTE = 4;
+export const UPSKY_SLIDING_WINDOW_MS = 60_000;
 
 export const UPSKY_CIRCUIT_BREAKER_STATUSES = new Set<number>([
   429, 403, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 527, 528, 529,
@@ -53,6 +55,7 @@ export interface UpskyPacingOptions {
   nowFn?: () => number;
   minDelayMs?: number;
   maxDelayMs?: number;
+  maxRequestsPerMinute?: number;
   enforceJitterInTest?: boolean;
 }
 
@@ -87,9 +90,11 @@ export function isUpskyCircuitBreakerStatus(status: number): boolean {
 
 const PersistedSlotSchema = z.object({
   lastSlotAtMs: z.number().finite().nonnegative(),
+  recentTimestampsMs: z.array(z.number().finite().nonnegative()).max(30).optional(),
 });
 
 const lastSlotAtByPath = new Map<string, number>();
+const recentTimestampsByPath = new Map<string, number[]>();
 const pacingTailByPath = new Map<string, Promise<void>>();
 const trackedSlotPaths = new Set<string>();
 
@@ -97,14 +102,16 @@ function slotFilePathFor(cooldownFilePath: string): string {
   return `${resolve(cooldownFilePath)}.slot.json`;
 }
 
-function readPersistedLastSlotAtMs(
+function readPersistedSlotState(
   cooldownFilePath: string,
   nowMs: number,
-): number | undefined {
+): { lastSlotAtMs: number | undefined; recentTimestampsMs: number[] } {
   const key = resolve(cooldownFilePath);
-  const inMem = lastSlotAtByPath.get(key);
+  const inMemLast = lastSlotAtByPath.get(key);
+  const inMemRecent = recentTimestampsByPath.get(key) ?? [];
   const slotPath = slotFilePathFor(key);
-  let diskVal: number | undefined;
+  let diskLast: number | undefined;
+  let diskRecent: number[] = [];
 
   if (existsSync(slotPath)) {
     try {
@@ -112,28 +119,49 @@ function readPersistedLastSlotAtMs(
         JSON.parse(readFileSync(slotPath, "utf8")),
       );
       if (parsed.success && parsed.data.lastSlotAtMs <= nowMs + 1_000) {
-        diskVal = parsed.data.lastSlotAtMs;
+        diskLast = parsed.data.lastSlotAtMs;
+        diskRecent = (parsed.data.recentTimestampsMs ?? []).filter(
+          (ts) => ts <= nowMs + 1_000,
+        );
       }
     } catch {
-      diskVal = undefined;
+      diskLast = undefined;
     }
   }
 
-  if (inMem !== undefined && diskVal !== undefined) {
-    return Math.max(inMem, diskVal);
-  }
-  return inMem ?? diskVal;
+  const lastSlotAtMs =
+    inMemLast !== undefined && diskLast !== undefined
+      ? Math.max(inMemLast, diskLast)
+      : (inMemLast ?? diskLast);
+  const recentTimestampsMs = Array.from(
+    new Set([...inMemRecent, ...diskRecent]),
+  ).sort((a, b) => a - b);
+
+  return { lastSlotAtMs, recentTimestampsMs };
 }
 
-function persistLastSlotAtMs(cooldownFilePath: string, slotAtMs: number): void {
+function persistSlotState(
+  cooldownFilePath: string,
+  slotAtMs: number,
+  recentTimestampsMs: readonly number[],
+): void {
   const key = resolve(cooldownFilePath);
+  const pruned = recentTimestampsMs
+    .filter(
+      (ts) => Number.isFinite(ts) && slotAtMs - ts < UPSKY_SLIDING_WINDOW_MS,
+    )
+    .slice(-20);
   lastSlotAtByPath.set(key, slotAtMs);
+  recentTimestampsByPath.set(key, pruned);
   const slotPath = slotFilePathFor(key);
   trackedSlotPaths.add(slotPath);
   try {
     atomicWriteFileSync(
       slotPath,
-      JSON.stringify({ lastSlotAtMs: slotAtMs }),
+      JSON.stringify({
+        lastSlotAtMs: slotAtMs,
+        recentTimestampsMs: pruned.slice(-15),
+      }),
       0o600,
     );
   } catch {
@@ -145,6 +173,7 @@ export function resetUpskyPacingState(cooldownFilePath?: string): void {
   if (cooldownFilePath) {
     const key = resolve(cooldownFilePath);
     lastSlotAtByPath.delete(key);
+    recentTimestampsByPath.delete(key);
     pacingTailByPath.delete(key);
     const slotPath = slotFilePathFor(key);
     trackedSlotPaths.delete(slotPath);
@@ -156,6 +185,7 @@ export function resetUpskyPacingState(cooldownFilePath?: string): void {
     return;
   }
   lastSlotAtByPath.clear();
+  recentTimestampsByPath.clear();
   pacingTailByPath.clear();
   for (const slotPath of trackedSlotPaths) {
     try {
@@ -323,22 +353,52 @@ export async function waitForUpskyPacingSlot(
     const randomFn = options?.randomFn ?? Math.random;
     const { minMs, maxMs } = resolveJitterBounds(options);
 
-    const lastAt = readPersistedLastSlotAtMs(key, nowFn());
+    const currentNow = nowFn();
+    const { lastSlotAtMs: lastAt, recentTimestampsMs } =
+      readPersistedSlotState(key, currentNow);
+    const maxReqPerMin =
+      options?.maxRequestsPerMinute ?? UPSKY_MAX_REQUESTS_PER_MINUTE;
     let waitedMs = 0;
 
-    if (lastAt !== undefined && maxMs > 0) {
-      const clampedRandom = Math.min(0.999_999, Math.max(0, randomFn()));
-      const targetSpacingMs =
-        minMs + Math.floor(clampedRandom * (maxMs - minMs + 1));
-      const elapsedMs = Math.max(0, nowFn() - lastAt);
-      const remainingMs = Math.max(0, targetSpacingMs - elapsedMs);
-      if (remainingMs > 0) {
-        waitedMs = remainingMs;
-        await sleepFn(remainingMs);
+    if (maxMs > 0) {
+      if (lastAt !== undefined) {
+        const clampedRandom = Math.min(0.999_999, Math.max(0, randomFn()));
+        const targetSpacingMs =
+          minMs + Math.floor(clampedRandom * (maxMs - minMs + 1));
+        const elapsedMs = Math.max(0, currentNow - lastAt);
+        waitedMs = Math.max(waitedMs, targetSpacingMs - elapsedMs);
+      }
+
+      const activeRecent = recentTimestampsMs.filter(
+        (ts) =>
+          Number.isFinite(ts) &&
+          currentNow - ts < UPSKY_SLIDING_WINDOW_MS &&
+          ts <= currentNow + 1_000,
+      );
+      if (maxReqPerMin > 0 && activeRecent.length >= maxReqPerMin) {
+        const oldestRelevant = activeRecent[activeRecent.length - maxReqPerMin];
+        if (oldestRelevant !== undefined) {
+          waitedMs = Math.max(
+            waitedMs,
+            oldestRelevant + UPSKY_SLIDING_WINDOW_MS - currentNow + 250,
+          );
+        }
+      }
+
+      if (waitedMs > 0) {
+        await sleepFn(waitedMs);
       }
     }
 
-    persistLastSlotAtMs(key, nowFn());
+    const recordedNow = nowFn();
+    const nextRecent = [
+      ...recentTimestampsMs.filter(
+        (ts) =>
+          Number.isFinite(ts) && recordedNow - ts < UPSKY_SLIDING_WINDOW_MS,
+      ),
+      recordedNow,
+    ];
+    persistSlotState(key, recordedNow, nextRecent);
     return waitedMs;
   } finally {
     release();

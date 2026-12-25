@@ -213,7 +213,7 @@ describe("UpSky Anti-Burst Pacing, 60-Minute Circuit Breaker & Single-Page Ticke
     });
     expect(fourthWait).toBe(9_000);
 
-    // Call 5 after >= 9,000ms natural idle time requires 0ms extra sleep
+    // Call 5 inside the 60s window triggers the <= 4 req/60s sliding-window cap
     clockMs += 9_500;
     const fifthWait = await waitForUpskyPacingSlot({
       cooldownFilePath,
@@ -221,7 +221,17 @@ describe("UpSky Anti-Burst Pacing, 60-Minute Circuit Breaker & Single-Page Ticke
       randomFn: () => 0.5,
       nowFn: () => clockMs,
     });
-    expect(fifthWait).toBe(0);
+    expect(fifthWait).toBeGreaterThanOrEqual(29_500);
+
+    // After > 60s natural idle time, next call requires 0ms extra sleep
+    clockMs += 61_000;
+    const sixthWait = await waitForUpskyPacingSlot({
+      cooldownFilePath,
+      sleepFn,
+      randomFn: () => 0.5,
+      nowFn: () => clockMs,
+    });
+    expect(sixthWait).toBe(0);
 
     // Default Vitest mode without injected sleepFn/overrides uses 0ms jitter
     const fastPath = join(tempDirs[0]!, "cooldown-fast.json");
